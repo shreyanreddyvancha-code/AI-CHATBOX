@@ -6,9 +6,14 @@
   "use strict";
 
   const STORAGE_KEY = "novachat_conversations_v1";
+  const MODEL_STORAGE_KEY = "novachat_model_v1";
+  const MAX_IMAGE_BYTES = 2.5 * 1024 * 1024; // Keep well under Vercel's 4.5 MB body limit
+  const MAX_TEXT_BYTES = 100 * 1024;
+  const MAX_ATTACHMENTS = 3;
 
   // DOM Elements
   const appShell = document.querySelector(".app-shell");
+  const mainContent = document.querySelector(".main-content");
   const sidebarBackdrop = document.getElementById("sidebarBackdrop");
   const openSidebarBtn = document.getElementById("openSidebarBtn");
   const closeSidebarBtn = document.getElementById("closeSidebarBtn");
@@ -19,7 +24,8 @@
   const statusDot = document.getElementById("statusDot");
   const statusTitle = document.getElementById("statusTitle");
   const statusSubtitle = document.getElementById("statusSubtitle");
-  const modelBadge = document.getElementById("modelBadge");
+  const modelSelect = document.getElementById("modelSelect");
+  const exportChatBtn = document.getElementById("exportChatBtn");
 
   const chatContainer = document.getElementById("chatContainer");
   const welcomeScreen = document.getElementById("welcomeScreen");
@@ -27,6 +33,9 @@
 
   const chatForm = document.getElementById("chatForm");
   const messageInput = document.getElementById("messageInput");
+  const attachBtn = document.getElementById("attachBtn");
+  const fileInput = document.getElementById("fileInput");
+  const attachmentPreview = document.getElementById("attachmentPreview");
   const sendBtn = document.getElementById("sendBtn");
   const sendIcon = document.getElementById("sendIcon");
   const stopIcon = document.getElementById("stopIcon");
@@ -34,6 +43,8 @@
   // Application State
   let conversations = loadConversations();
   let activeChatId = conversations.length > 0 ? conversations[0].id : null;
+  let selectedModel = loadSelectedModel();
+  let pendingAttachments = [];
   let isGenerating = false;
   let activeAbortController = null;
 
@@ -42,6 +53,9 @@
   // ========================================================================
 
   function init() {
+    if (modelSelect) {
+      modelSelect.value = selectedModel;
+    }
     if (!activeChatId) {
       createNewChat({ switchImmediately: true, persistEmpty: false });
     }
@@ -52,20 +66,40 @@
     checkBackendHealth();
   }
 
+  function loadSelectedModel() {
+    try {
+      return localStorage.getItem(MODEL_STORAGE_KEY) || "gemini-flash-lite-latest";
+    } catch {
+      return "gemini-flash-lite-latest";
+    }
+  }
+
+  function saveSelectedModel(model) {
+    selectedModel = model;
+    try {
+      localStorage.setItem(MODEL_STORAGE_KEY, model);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
   async function checkBackendHealth() {
     try {
       const res = await fetch("/api/health");
       if (!res.ok) throw new Error("Health check failed");
       const data = await res.json();
 
-      if (modelBadge && data.model) {
-        modelBadge.textContent = data.model;
+      if (modelSelect && Array.isArray(data.models) && data.models.length > 0) {
+        const hasSaved = data.models.includes(selectedModel);
+        const active = hasSaved ? selectedModel : data.model || data.models[0];
+        saveSelectedModel(active);
+        modelSelect.value = active;
       }
 
       if (data.configured) {
         statusDot?.classList.remove("warning");
         if (statusTitle) statusTitle.textContent = "Gemini Connected";
-        if (statusSubtitle) statusSubtitle.textContent = data.model || "Ready";
+        if (statusSubtitle) statusSubtitle.textContent = selectedModel;
       } else {
         statusDot?.classList.add("warning");
         if (statusTitle) statusTitle.textContent = "API Key Needed";
@@ -88,6 +122,63 @@
     newChatBtn.addEventListener("click", () => startFreshChat());
     mobileNewChatBtn.addEventListener("click", () => startFreshChat());
 
+    // Model switcher
+    modelSelect?.addEventListener("change", () => {
+      saveSelectedModel(modelSelect.value);
+      if (statusTitle?.textContent === "Gemini Connected" && statusSubtitle) {
+        statusSubtitle.textContent = selectedModel;
+      }
+    });
+
+    // Export active chat
+    exportChatBtn?.addEventListener("click", exportActiveChat);
+
+    // File / image upload
+    attachBtn?.addEventListener("click", () => fileInput?.click());
+    fileInput?.addEventListener("change", (event) => {
+      if (event.target.files?.length) {
+        handleSelectedFiles(event.target.files);
+        fileInput.value = "";
+      }
+    });
+
+    // Paste image support
+    messageInput.addEventListener("paste", (event) => {
+      const items = event.clipboardData?.items;
+      if (!items) return;
+      const files = [];
+      for (const item of items) {
+        if (item.kind === "file") {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+      if (files.length > 0) {
+        event.preventDefault();
+        handleSelectedFiles(files);
+      }
+    });
+
+    // Drag and drop file support
+    if (mainContent) {
+      mainContent.addEventListener("dragover", (event) => {
+        event.preventDefault();
+        mainContent.classList.add("drag-over");
+      });
+      mainContent.addEventListener("dragleave", (event) => {
+        if (!mainContent.contains(event.relatedTarget)) {
+          mainContent.classList.remove("drag-over");
+        }
+      });
+      mainContent.addEventListener("drop", (event) => {
+        event.preventDefault();
+        mainContent.classList.remove("drag-over");
+        if (event.dataTransfer?.files?.length) {
+          handleSelectedFiles(event.dataTransfer.files);
+        }
+      });
+    }
+
     // Prompt suggestion cards
     document.querySelectorAll(".suggestion-card").forEach((card) => {
       card.addEventListener("click", () => {
@@ -107,7 +198,7 @@
     messageInput.addEventListener("keydown", (event) => {
       if (event.key === "Enter" && !event.shiftKey) {
         event.preventDefault();
-        if (!isGenerating && messageInput.value.trim()) {
+        if (!isGenerating && (messageInput.value.trim() || pendingAttachments.length > 0)) {
           chatForm.requestSubmit();
         }
       }
@@ -121,7 +212,7 @@
         return;
       }
       const text = messageInput.value.trim();
-      if (!text) return;
+      if (!text && pendingAttachments.length === 0) return;
       submitUserMessage(text);
     });
 
@@ -176,11 +267,27 @@
   }
 
   function saveConversations() {
+    const nonEmpty = conversations.filter((c) => c.messages.length > 0);
     try {
-      const nonEmpty = conversations.filter((c) => c.messages.length > 0);
       localStorage.setItem(STORAGE_KEY, JSON.stringify(nonEmpty));
     } catch {
-      // Ignore storage quota errors in restricted environments
+      // If images exceed localStorage quota, save text + attachment metadata without raw base64
+      try {
+        const compact = nonEmpty.map((chat) => ({
+          ...chat,
+          messages: chat.messages.map((msg) => ({
+            ...msg,
+            attachments: Array.isArray(msg.attachments)
+              ? msg.attachments.map((att) =>
+                  att.kind === "image" ? { kind: "image-ref", name: att.name, mimeType: att.mimeType } : att
+                )
+              : undefined,
+          })),
+        }));
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(compact));
+      } catch {
+        // Ignore remaining storage quota errors
+      }
     }
   }
 
@@ -313,6 +420,7 @@
   function renderActiveChat() {
     const chat = getActiveChat();
     messagesList.innerHTML = "";
+    updateExportButton();
 
     if (!chat || chat.messages.length === 0) {
       welcomeScreen.classList.remove("hidden");
@@ -324,14 +432,54 @@
     messagesList.classList.remove("hidden");
 
     chat.messages.forEach((msg) => {
-      const row = createMessageRow(msg.role, msg.content);
+      const row = createMessageRow(msg.role, msg.content, { attachments: msg.attachments });
       messagesList.appendChild(row);
     });
 
     scrollToBottom(true);
   }
 
-  function createMessageRow(role, content, { isTypingPlaceholder = false } = {}) {
+  function updateExportButton() {
+    if (!exportChatBtn) return;
+    const chat = getActiveChat();
+    exportChatBtn.disabled = !chat || chat.messages.length === 0;
+  }
+
+  function exportActiveChat() {
+    const chat = getActiveChat();
+    if (!chat || chat.messages.length === 0) return;
+
+    const lines = [`# ${chat.title || "NovaChat Conversation"}`, ""];
+    for (const msg of chat.messages) {
+      const speaker = msg.role === "user" ? "You" : "Nova AI";
+      lines.push(`## ${speaker}`);
+      if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
+        const names = msg.attachments.map((a) => `\`${a.name}\``).join(", ");
+        lines.push(`*Attachments: ${names}*`, "");
+      }
+      if (msg.content) {
+        lines.push(msg.content);
+      }
+      lines.push("");
+    }
+
+    const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const slug = (chat.title || "novachat")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "")
+      .slice(0, 40) || "novachat";
+    a.href = url;
+    a.download = `${slug}.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function createMessageRow(role, content, { isTypingPlaceholder = false, attachments = [] } = {}) {
     const row = document.createElement("div");
     row.className = `message-row ${role}`;
 
@@ -341,7 +489,31 @@
           <div class="message-bubble"></div>
         </div>
       `;
-      row.querySelector(".message-bubble").textContent = content;
+      const bubble = row.querySelector(".message-bubble");
+      if (Array.isArray(attachments) && attachments.length > 0) {
+        const attWrap = document.createElement("div");
+        attWrap.className = "message-attachments";
+        for (const att of attachments) {
+          if (att.kind === "image" && att.data && att.mimeType) {
+            const img = document.createElement("img");
+            img.className = "message-att-img";
+            img.src = `data:${att.mimeType};base64,${att.data}`;
+            img.alt = att.name || "Uploaded image";
+            attWrap.appendChild(img);
+          } else {
+            const badge = document.createElement("span");
+            badge.className = "message-att-file";
+            badge.textContent = `📎 ${att.name || "file"}`;
+            attWrap.appendChild(badge);
+          }
+        }
+        bubble.appendChild(attWrap);
+      }
+      if (content) {
+        const textNode = document.createElement("div");
+        textNode.textContent = content;
+        bubble.appendChild(textNode);
+      }
       return row;
     }
 
@@ -393,38 +565,146 @@
   }
 
   // ========================================================================
+  // Attachments (Images & Code/Text Files)
+  // ========================================================================
+
+  async function handleSelectedFiles(fileList) {
+    for (const file of Array.from(fileList)) {
+      if (pendingAttachments.length >= MAX_ATTACHMENTS) {
+        alert(`You can attach up to ${MAX_ATTACHMENTS} files per message.`);
+        break;
+      }
+
+      if (file.type.startsWith("image/")) {
+        if (file.size > MAX_IMAGE_BYTES) {
+          alert(`"${file.name}" is too large. Please keep images under 2.5 MB.`);
+          continue;
+        }
+        const base64 = await readFileAsBase64(file);
+        pendingAttachments.push({
+          kind: "image",
+          name: file.name || "image.png",
+          mimeType: file.type,
+          data: base64,
+        });
+      } else {
+        if (file.size > MAX_TEXT_BYTES) {
+          alert(`"${file.name}" is too large. Please keep text/code files under 100 KB.`);
+          continue;
+        }
+        const text = await file.text();
+        pendingAttachments.push({
+          kind: "text",
+          name: file.name,
+          mimeType: file.type || "text/plain",
+          text,
+        });
+      }
+    }
+
+    renderAttachmentPreview();
+    updateComposerState();
+  }
+
+  function readFileAsBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = String(reader.result || "");
+        const commaIdx = result.indexOf(",");
+        resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+      };
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function renderAttachmentPreview() {
+    if (!attachmentPreview) return;
+    attachmentPreview.innerHTML = "";
+
+    if (pendingAttachments.length === 0) {
+      attachmentPreview.classList.add("hidden");
+      return;
+    }
+
+    attachmentPreview.classList.remove("hidden");
+    pendingAttachments.forEach((att, index) => {
+      const chip = document.createElement("div");
+      chip.className = "attachment-chip";
+
+      if (att.kind === "image") {
+        const img = document.createElement("img");
+        img.className = "attachment-thumb";
+        img.src = `data:${att.mimeType};base64,${att.data}`;
+        img.alt = att.name;
+        chip.appendChild(img);
+      }
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "attachment-name";
+      nameEl.textContent = att.name;
+      chip.appendChild(nameEl);
+
+      const removeBtn = document.createElement("button");
+      removeBtn.className = "attachment-remove";
+      removeBtn.type = "button";
+      removeBtn.title = "Remove attachment";
+      removeBtn.setAttribute("aria-label", `Remove ${att.name}`);
+      removeBtn.textContent = "×";
+      removeBtn.addEventListener("click", () => {
+        pendingAttachments.splice(index, 1);
+        renderAttachmentPreview();
+        updateComposerState();
+      });
+      chip.appendChild(removeBtn);
+
+      attachmentPreview.appendChild(chip);
+    });
+  }
+
+  // ========================================================================
   // Sending Messages & Typing Animation
   // ========================================================================
 
   function submitUserMessage(rawText) {
     const text = rawText.trim();
-    if (!text || isGenerating) return;
+    const attachments = pendingAttachments.slice();
+    if ((!text && attachments.length === 0) || isGenerating) return;
 
     let chat = getActiveChat();
     if (!chat) {
       chat = createNewChat({ switchImmediately: true });
     }
 
-    // Auto-title chat from first user message
+    // Auto-title chat from first user message or attachment
     if (chat.messages.length === 0) {
-      chat.title = text.length > 36 ? text.slice(0, 36).trim() + "..." : text;
+      const seed = text || attachments[0]?.name || "New Chat";
+      chat.title = seed.length > 36 ? seed.slice(0, 36).trim() + "..." : seed;
     }
 
-    chat.messages.push({ role: "user", content: text });
+    chat.messages.push({
+      role: "user",
+      content: text,
+      ...(attachments.length > 0 ? { attachments } : {}),
+    });
     chat.updatedAt = Date.now();
     saveConversations();
 
-    // Clear composer
+    // Clear composer & attachments
     messageInput.value = "";
+    pendingAttachments = [];
+    renderAttachmentPreview();
     autoResizeTextarea();
     updateComposerState();
+    updateExportButton();
 
     // Switch out of welcome screen if needed
     welcomeScreen.classList.add("hidden");
     messagesList.classList.remove("hidden");
 
     // Append user bubble
-    messagesList.appendChild(createMessageRow("user", text));
+    messagesList.appendChild(createMessageRow("user", text, { attachments }));
     renderHistorySidebar();
     scrollToBottom(true);
 
@@ -449,7 +729,10 @@
       const response = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messages: chat.messages }),
+        body: JSON.stringify({
+          model: selectedModel,
+          messages: chat.messages,
+        }),
         signal: activeAbortController.signal,
       });
 
@@ -763,7 +1046,7 @@
       sendBtn.disabled = false;
       return;
     }
-    sendBtn.disabled = messageInput.value.trim().length === 0;
+    sendBtn.disabled = messageInput.value.trim().length === 0 && pendingAttachments.length === 0;
   }
 
   function scrollToBottom(immediate) {

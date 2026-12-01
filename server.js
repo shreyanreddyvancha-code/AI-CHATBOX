@@ -17,13 +17,15 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 5500;
 const HOST = process.env.HOST || "0.0.0.0";
-const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-flash-lite-latest").trim();
-const FALLBACK_MODELS = [
-  GEMINI_MODEL,
+const ALLOWED_MODELS = [
   "gemini-flash-lite-latest",
   "gemini-3.5-flash-lite",
   "gemini-3.5-flash",
-].filter((m, idx, arr) => m && arr.indexOf(m) === idx);
+  "gemini-3.8-flash",
+];
+const GEMINI_MODEL = ALLOWED_MODELS.includes((process.env.GEMINI_MODEL || "").trim())
+  ? process.env.GEMINI_MODEL.trim()
+  : "gemini-flash-lite-latest";
 
 function getApiKey() {
   const key = (process.env.GEMINI_API_KEY || "").trim();
@@ -64,7 +66,7 @@ function formatErrorMessage(err) {
 }
 
 const app = express();
-app.use(express.json({ limit: "1mb" }));
+app.use(express.json({ limit: "4mb" }));
 
 // Expose only the frontend assets (never .env, server.js, or package.json)
 app.get("/", (_req, res) => {
@@ -85,8 +87,45 @@ app.get("/api/health", (_req, res) => {
     ok: true,
     configured: Boolean(getApiKey()),
     model: GEMINI_MODEL,
+    models: ALLOWED_MODELS,
   });
 });
+
+function buildMessageParts(msg) {
+  const parts = [];
+  const textChunks = [];
+
+  if (typeof msg.content === "string" && msg.content.trim()) {
+    textChunks.push(msg.content.trim());
+  }
+
+  if (Array.isArray(msg.attachments)) {
+    for (const att of msg.attachments) {
+      if (!att || typeof att !== "object") continue;
+      if (att.kind === "image" && typeof att.data === "string" && typeof att.mimeType === "string") {
+        if (att.mimeType.startsWith("image/")) {
+          parts.push({
+            inlineData: {
+              mimeType: att.mimeType,
+              data: att.data,
+            },
+          });
+        }
+      } else if (att.kind === "text" && typeof att.text === "string") {
+        const safeName = typeof att.name === "string" ? att.name : "attachment.txt";
+        textChunks.push(`[Attached file: ${safeName}]\n\`\`\`\n${att.text}\n\`\`\``);
+      }
+    }
+  }
+
+  if (textChunks.length > 0) {
+    parts.unshift({ text: textChunks.join("\n\n") });
+  } else if (parts.length > 0) {
+    parts.unshift({ text: "Please describe or help with this image." });
+  }
+
+  return parts;
+}
 
 app.post("/api/chat", async (req, res) => {
   const apiKey = getApiKey();
@@ -96,16 +135,20 @@ app.post("/api/chat", async (req, res) => {
     });
   }
 
+  const rawModel = typeof req.body?.model === "string" ? req.body.model.trim() : "";
+  const selectedModel = ALLOWED_MODELS.includes(rawModel) ? rawModel : GEMINI_MODEL;
+
   const rawMessages = Array.isArray(req.body?.messages) ? req.body.messages : [];
   const contents = rawMessages
-    .filter((m) => m && typeof m.content === "string" && m.content.trim().length > 0)
+    .filter((m) => m && typeof m === "object")
     .map((m) => ({
       role: m.role === "ai" || m.role === "model" ? "model" : "user",
-      parts: [{ text: m.content.trim() }],
-    }));
+      parts: buildMessageParts(m),
+    }))
+    .filter((m) => m.parts.length > 0);
 
   if (contents.length === 0) {
-    return res.status(400).json({ error: "Please provide at least one message." });
+    return res.status(400).json({ error: "Please provide a message or attachment." });
   }
 
   res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
@@ -127,14 +170,21 @@ app.post("/api/chat", async (req, res) => {
   };
 
   const ai = new GoogleGenAI({ apiKey });
-  // Retry primary model once before moving to fallbacks
-  const attempts = [GEMINI_MODEL, ...FALLBACK_MODELS];
+  // Try selected model twice, then fall back across fast models if busy
+  const fallbacks = [
+    selectedModel,
+    selectedModel,
+    "gemini-flash-lite-latest",
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+  ].filter((m, idx, arr) => m && (idx < 2 || arr.indexOf(m) === idx));
+
   let lastError = null;
   let emittedAnyChunk = false;
 
-  for (let i = 0; i < attempts.length; i += 1) {
+  for (let i = 0; i < fallbacks.length; i += 1) {
     if (clientClosed) break;
-    const modelName = attempts[i];
+    const modelName = fallbacks[i];
 
     try {
       const stream = await ai.models.generateContentStream({
@@ -155,7 +205,7 @@ app.post("/api/chat", async (req, res) => {
         }
       }
 
-      sendEvent({ done: true });
+      sendEvent({ done: true, model: modelName });
       res.end();
       return;
     } catch (err) {
