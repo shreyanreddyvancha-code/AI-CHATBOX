@@ -1,6 +1,9 @@
+import { createRequire } from "node:module";
 import { Document, HeadingLevel, Packer, Paragraph, TextRun } from "docx";
 import PDFDocument from "pdfkit";
-import PptxGenJS from "pptxgenjs";
+
+const require = createRequire(import.meta.url);
+const PptxGenJS = require("pptxgenjs");
 
 const PptxGen = PptxGenJS?.default || PptxGenJS;
 const PdfDoc = PDFDocument?.default || PDFDocument;
