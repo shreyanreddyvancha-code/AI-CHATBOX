@@ -25,7 +25,8 @@
   const statusTitle = document.getElementById("statusTitle");
   const statusSubtitle = document.getElementById("statusSubtitle");
   const modelSelect = document.getElementById("modelSelect");
-  const exportChatBtn = document.getElementById("exportChatBtn");
+  const exportMenuBtn = document.getElementById("exportMenuBtn");
+  const exportDropdown = document.getElementById("exportDropdown");
 
   const chatContainer = document.getElementById("chatContainer");
   const welcomeScreen = document.getElementById("welcomeScreen");
@@ -130,8 +131,33 @@
       }
     });
 
-    // Export active chat
-    exportChatBtn?.addEventListener("click", exportActiveChat);
+    // Export dropdown menu
+    exportMenuBtn?.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (exportMenuBtn.disabled) return;
+      const isHidden = exportDropdown?.classList.toggle("hidden");
+      exportMenuBtn.setAttribute("aria-expanded", String(!isHidden));
+    });
+
+    exportDropdown?.querySelectorAll(".export-option").forEach((opt) => {
+      opt.addEventListener("click", () => {
+        const format = opt.getAttribute("data-format");
+        exportDropdown.classList.add("hidden");
+        exportMenuBtn?.setAttribute("aria-expanded", "false");
+        if (format) exportActiveChat(format);
+      });
+    });
+
+    document.addEventListener("click", (event) => {
+      if (
+        exportDropdown &&
+        !exportDropdown.classList.contains("hidden") &&
+        !event.target.closest(".export-menu-wrap")
+      ) {
+        exportDropdown.classList.add("hidden");
+        exportMenuBtn?.setAttribute("aria-expanded", "false");
+      }
+    });
 
     // File / image upload
     attachBtn?.addEventListener("click", () => fileInput?.click());
@@ -431,8 +457,15 @@
     welcomeScreen.classList.add("hidden");
     messagesList.classList.remove("hidden");
 
-    chat.messages.forEach((msg) => {
-      const row = createMessageRow(msg.role, msg.content, { attachments: msg.attachments });
+    chat.messages.forEach((msg, index) => {
+      const prevUserText =
+        msg.role === "ai" && index > 0 && chat.messages[index - 1]?.role === "user"
+          ? chat.messages[index - 1].content
+          : "";
+      const row = createMessageRow(msg.role, msg.content, {
+        attachments: msg.attachments,
+        preferredFormat: msg.preferredFormat || detectRequestedDocFormat(prevUserText),
+      });
       messagesList.appendChild(row);
     });
 
@@ -440,15 +473,20 @@
   }
 
   function updateExportButton() {
-    if (!exportChatBtn) return;
+    if (!exportMenuBtn) return;
     const chat = getActiveChat();
-    exportChatBtn.disabled = !chat || chat.messages.length === 0;
+    exportMenuBtn.disabled = !chat || chat.messages.length === 0;
   }
 
-  function exportActiveChat() {
-    const chat = getActiveChat();
-    if (!chat || chat.messages.length === 0) return;
+  function detectRequestedDocFormat(promptText) {
+    const p = String(promptText || "").toLowerCase();
+    if (/\b(pptx|powerpoint|ppt|slide\s*deck|slides|presentation)\b/.test(p)) return "pptx";
+    if (/\b(docx|word\s*doc|word\s*document|ms\s*word)\b/.test(p)) return "docx";
+    if (/\bpdf\b/.test(p)) return "pdf";
+    return null;
+  }
 
+  function buildChatMarkdown(chat) {
     const lines = [`# ${chat.title || "NovaChat Conversation"}`, ""];
     for (const msg of chat.messages) {
       const speaker = msg.role === "user" ? "You" : "Nova AI";
@@ -462,24 +500,86 @@
       }
       lines.push("");
     }
+    return lines.join("\n");
+  }
 
-    const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+  async function exportActiveChat(format = "md") {
+    const chat = getActiveChat();
+    if (!chat || chat.messages.length === 0) return;
+
+    const markdown = buildChatMarkdown(chat);
+    if (format === "md") {
+      const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+      triggerBlobDownload(blob, `${slugifyTitle(chat.title)}.md`);
+      return;
+    }
+
+    await downloadGeneratedDocument(format, chat.title || "NovaChat Conversation", markdown, exportMenuBtn);
+  }
+
+  function slugifyTitle(title) {
+    return (
+      String(title || "novachat")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "")
+        .slice(0, 40) || "novachat"
+    );
+  }
+
+  function triggerBlobDownload(blob, filename) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    const slug = (chat.title || "novachat")
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-|-$/g, "")
-      .slice(0, 40) || "novachat";
     a.href = url;
-    a.download = `${slug}.md`;
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
   }
 
-  function createMessageRow(role, content, { isTypingPlaceholder = false, attachments = [] } = {}) {
+  async function downloadGeneratedDocument(format, title, content, buttonEl) {
+    const labelTarget = buttonEl?.querySelector("span") || buttonEl;
+    const originalText = labelTarget ? labelTarget.textContent : "";
+    if (buttonEl) buttonEl.disabled = true;
+    if (labelTarget) labelTarget.textContent = "Generating...";
+
+    try {
+      const response = await fetch("/api/export", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ format, title, content }),
+      });
+
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({}));
+        throw new Error(err.error || `Export failed (${response.status})`);
+      }
+
+      const blob = await response.blob();
+      triggerBlobDownload(blob, `${slugifyTitle(title)}.${format}`);
+      if (labelTarget) {
+        labelTarget.textContent = "Saved!";
+        setTimeout(() => {
+          labelTarget.textContent = originalText;
+        }, 1600);
+      }
+    } catch (err) {
+      alert(err?.message || `Could not export ${format.toUpperCase()} file.`);
+      if (labelTarget) labelTarget.textContent = originalText;
+    } finally {
+      if (buttonEl) {
+        buttonEl.disabled = false;
+        if (buttonEl === exportMenuBtn) updateExportButton();
+      }
+    }
+  }
+
+  function createMessageRow(
+    role,
+    content,
+    { isTypingPlaceholder = false, attachments = [], preferredFormat = null } = {}
+  ) {
     const row = document.createElement("div");
     row.className = `message-row ${role}`;
 
@@ -536,6 +636,15 @@
             </svg>
             <span>Copy</span>
           </button>
+          <button class="msg-action-btn doc-export-btn ${preferredFormat === "docx" ? "primary-doc" : ""}" type="button" data-format="docx" title="Download as Word (.docx)">
+            <span>${preferredFormat === "docx" ? "Download Word (.docx)" : "Word"}</span>
+          </button>
+          <button class="msg-action-btn doc-export-btn ${preferredFormat === "pptx" ? "primary-doc" : ""}" type="button" data-format="pptx" title="Download as PowerPoint (.pptx)">
+            <span>${preferredFormat === "pptx" ? "Download PPT (.pptx)" : "PPT"}</span>
+          </button>
+          <button class="msg-action-btn doc-export-btn ${preferredFormat === "pdf" ? "primary-doc" : ""}" type="button" data-format="pdf" title="Download as PDF (.pdf)">
+            <span>${preferredFormat === "pdf" ? "Download PDF (.pdf)" : "PDF"}</span>
+          </button>
         </div>
       </div>
     `;
@@ -559,6 +668,18 @@
       const textToCopy = row.dataset.rawText || content;
       copyTextToClipboard(textToCopy, copyBtn);
     });
+
+    row.querySelectorAll(".doc-export-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const format = btn.getAttribute("data-format");
+        const rawText = row.dataset.rawText || content;
+        const chatTitle = getActiveChat()?.title || "NovaChat Document";
+        if (format && rawText.trim()) {
+          downloadGeneratedDocument(format, chatTitle, rawText, btn);
+        }
+      });
+    });
+
     row.dataset.rawText = content;
 
     return row;
@@ -709,14 +830,17 @@
     scrollToBottom(true);
 
     // Start Gemini streaming response
-    streamGeminiResponse(chat);
+    streamGeminiResponse(chat, detectRequestedDocFormat(text));
   }
 
-  async function streamGeminiResponse(chat) {
+  async function streamGeminiResponse(chat, preferredFormat = null) {
     setGeneratingState(true);
     activeAbortController = new AbortController();
 
-    const aiRow = createMessageRow("ai", "", { isTypingPlaceholder: true });
+    const aiRow = createMessageRow("ai", "", {
+      isTypingPlaceholder: true,
+      preferredFormat,
+    });
     messagesList.appendChild(aiRow);
     scrollToBottom(true);
 

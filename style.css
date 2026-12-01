@@ -456,6 +456,43 @@ textarea {
   cursor: not-allowed;
 }
 
+.export-menu-wrap {
+  position: relative;
+}
+
+.export-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 170px;
+  padding: 6px;
+  border-radius: var(--radius-md);
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-medium);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 50;
+}
+
+.export-option {
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13px;
+  cursor: pointer;
+  transition: background-color var(--transition-fast);
+}
+
+.export-option:hover {
+  background-color: var(--bg-surface-hover);
+}
+
 /* ==========================================================================
    Chat Container & Welcome Screen
    ========================================================================== */
@@ -731,9 +768,10 @@ textarea {
 /* Message Footer Actions */
 .message-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  margin-top: 6px;
+  gap: 6px;
+  margin-top: 8px;
   padding-left: 2px;
 }
 
@@ -745,15 +783,32 @@ textarea {
   background: transparent;
   color: var(--text-muted);
   font-size: 12px;
-  padding: 4px 7px;
+  padding: 4px 8px;
   border-radius: 6px;
   cursor: pointer;
-  transition: color var(--transition-fast), background-color var(--transition-fast);
+  transition: color var(--transition-fast), background-color var(--transition-fast), border-color var(--transition-fast);
 }
 
-.msg-action-btn:hover {
+.msg-action-btn:hover:not(:disabled) {
   color: var(--text-primary);
   background-color: rgba(255, 255, 255, 0.06);
+}
+
+.msg-action-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.msg-action-btn.primary-doc {
+  background-color: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  font-weight: 600;
+}
+
+.msg-action-btn.primary-doc:hover:not(:disabled) {
+  background-color: rgba(16, 185, 129, 0.24);
+  color: #6ee7b7;
 }
 
 /* ==========================================================================

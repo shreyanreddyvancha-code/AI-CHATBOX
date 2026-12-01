@@ -104,21 +104,32 @@
         </div>
 
         <div class="top-bar-right">
-          <button
-            id="exportChatBtn"
-            class="top-action-btn"
-            type="button"
-            disabled
-            title="Export chat as Markdown"
-            aria-label="Export chat as Markdown"
-          >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-              <polyline points="7 10 12 15 17 10" />
-              <line x1="12" y1="15" x2="12" y2="3" />
-            </svg>
-            <span class="hide-xs">Export</span>
-          </button>
+          <div class="export-menu-wrap">
+            <button
+              id="exportMenuBtn"
+              class="top-action-btn"
+              type="button"
+              disabled
+              aria-haspopup="true"
+              aria-expanded="false"
+              title="Export conversation"
+              aria-label="Export conversation"
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+              <span class="hide-xs">Export</span>
+            </button>
+
+            <div id="exportDropdown" class="export-dropdown hidden" role="menu">
+              <button class="export-option" type="button" data-format="docx" role="menuitem">Word (.docx)</button>
+              <button class="export-option" type="button" data-format="pptx" role="menuitem">PowerPoint (.pptx)</button>
+              <button class="export-option" type="button" data-format="pdf" role="menuitem">PDF (.pdf)</button>
+              <button class="export-option" type="button" data-format="md" role="menuitem">Markdown (.md)</button>
+            </div>
+          </div>
 
           <button
             id="mobileNewChatBtn"

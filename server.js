@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import { GoogleGenAI } from "@google/genai";
+import { generateDocumentBuffer } from "./documentGenerator.js";
 
 // Prefer IPv4 on Windows to prevent transient Node fetch/undici IPv6 timeouts
 dns.setDefaultResultOrder("ipv4first");
@@ -192,7 +193,9 @@ app.post("/api/chat", async (req, res) => {
         contents,
         config: {
           systemInstruction:
-            "You are Nova AI, a helpful, concise, and clear AI assistant. Format code using fenced markdown code blocks when helpful.",
+            "You are Nova AI, a helpful, concise, and clear AI assistant. Format code using fenced markdown code blocks when helpful. " +
+            "When the user asks you to create, write, or generate a Word document, PowerPoint presentation (PPT), or PDF, " +
+            "structure the output cleanly in Markdown starting with a '# Title' heading and '## Section' (or '## Slide N: Title' for presentations) headings with concise bullet points and paragraphs so it exports directly to .docx, .pptx, or .pdf.",
         },
       });
 
@@ -225,6 +228,36 @@ app.post("/api/chat", async (req, res) => {
 
   sendEvent({ error: formatErrorMessage(lastError) });
   res.end();
+});
+
+app.post("/api/export", async (req, res) => {
+  try {
+    const format = String(req.body?.format || "").toLowerCase().trim();
+    const content = typeof req.body?.content === "string" ? req.body.content.trim() : "";
+    const title = typeof req.body?.title === "string" ? req.body.title.trim() : "NovaChat Document";
+
+    if (!["docx", "pptx", "pdf"].includes(format)) {
+      return res.status(400).json({ error: "Format must be docx, pptx, or pdf." });
+    }
+    if (!content) {
+      return res.status(400).json({ error: "No content provided to export." });
+    }
+
+    const { buffer, mimeType, ext } = await generateDocumentBuffer({ format, title, content });
+    const safeSlug =
+      title
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "")
+        .slice(0, 40) || "novachat-document";
+
+    res.setHeader("Content-Type", mimeType);
+    res.setHeader("Content-Disposition", `attachment; filename="${safeSlug}.${ext}"`);
+    res.send(buffer);
+  } catch (err) {
+    console.error("Document export error:", err);
+    res.status(500).json({ error: err?.message || "Failed to generate document." });
+  }
 });
 
 if (!process.env.VERCEL) {
