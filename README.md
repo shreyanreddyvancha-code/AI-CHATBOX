@@ -9,7 +9,7 @@ A ChatGPT-inspired dark-themed AI chatbot built with HTML, CSS, JavaScript, Node
 - Markdown formatting (headings, lists, bold/italic, inline code, and fenced code blocks with copy buttons)
 - Responsive layout for desktop and mobile devices
 
-## Setup
+## Local Setup
 
 1. Install dependencies:
    ```bash
@@ -33,3 +33,11 @@ A ChatGPT-inspired dark-themed AI chatbot built with HTML, CSS, JavaScript, Node
    ```
 
 4. Open `http://localhost:5500/` in your browser.
+
+## Deploy Publicly (Render — Free Tier)
+
+1. Sign in at [render.com](https://render.com) with your GitHub account.
+2. Click **New +** → **Web Service** and select your `AI-CHATBOX` repository.
+3. Render reads `render.yaml` automatically (or set **Build Command**: `npm install`, **Start Command**: `npm start`).
+4. Under **Environment Variables**, add `GEMINI_API_KEY` with your Gemini API key.
+5. Click **Deploy Web Service** to get your public `https://...onrender.com` URL.

@@ -16,6 +16,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 5500;
+const HOST = process.env.HOST || "0.0.0.0";
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-flash-lite-latest").trim();
 const FALLBACK_MODELS = [
   GEMINI_MODEL,
@@ -173,6 +174,6 @@ app.post("/api/chat", async (req, res) => {
   res.end();
 });
 
-app.listen(PORT, "127.0.0.1", () => {
+app.listen(PORT, HOST, () => {
   console.log(`NovaChat server running at http://localhost:${PORT}/ (model: ${GEMINI_MODEL})`);
 });

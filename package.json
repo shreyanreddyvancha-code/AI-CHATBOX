@@ -4,6 +4,9 @@
   "description": "Modern ChatGPT-style AI chatbot powered by Node.js and Google Gemini",
   "type": "module",
   "main": "server.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
     "start": "node server.js"
   },
