@@ -25,8 +25,6 @@ const FALLBACK_MODELS = [
   "gemini-3.5-flash",
 ].filter((m, idx, arr) => m && arr.indexOf(m) === idx);
 
-const PUBLIC_FILES = new Set(["/", "/index.html", "/style.css", "/script.js"]);
-
 function getApiKey() {
   const key = (process.env.GEMINI_API_KEY || "").trim();
   if (!key || key === "your_gemini_api_key_here") {
@@ -69,12 +67,17 @@ const app = express();
 app.use(express.json({ limit: "1mb" }));
 
 // Expose only the frontend assets (never .env, server.js, or package.json)
-app.use((req, res, next) => {
-  if (req.method === "GET" && PUBLIC_FILES.has(req.path)) {
-    const file = req.path === "/" ? "index.html" : req.path.slice(1);
-    return res.sendFile(path.join(__dirname, file));
-  }
-  next();
+app.get("/", (_req, res) => {
+  res.sendFile(path.join(__dirname, "index.html"));
+});
+app.get("/index.html", (_req, res) => {
+  res.sendFile(path.join(__dirname, "index.html"));
+});
+app.get("/style.css", (_req, res) => {
+  res.sendFile(path.join(__dirname, "style.css"));
+});
+app.get("/script.js", (_req, res) => {
+  res.sendFile(path.join(__dirname, "script.js"));
 });
 
 app.get("/api/health", (_req, res) => {
@@ -174,6 +177,10 @@ app.post("/api/chat", async (req, res) => {
   res.end();
 });
 
-app.listen(PORT, HOST, () => {
-  console.log(`NovaChat server running at http://localhost:${PORT}/ (model: ${GEMINI_MODEL})`);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, HOST, () => {
+    console.log(`NovaChat server running at http://localhost:${PORT}/ (model: ${GEMINI_MODEL})`);
+  });
+}
+
+export default app;
