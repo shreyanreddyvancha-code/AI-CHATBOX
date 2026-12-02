@@ -12,6 +12,7 @@
   --bg-code: rgba(8, 12, 22, 0.72);
 
   --glass-border: rgba(255, 255, 255, 0.16);
+  --glass-highlight: rgba(255, 255, 255, 0.045);
   --glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.2);
   --glass-shadow: 0 12px 36px rgba(0, 0, 0, 0.34);
 
