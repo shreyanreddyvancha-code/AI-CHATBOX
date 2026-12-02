@@ -67,7 +67,7 @@ function formatErrorMessage(err) {
 }
 
 const app = express();
-app.use(express.json({ limit: "4mb" }));
+app.use(express.json({ limit: "4.4mb" }));
 
 // Expose only the frontend assets (never .env, server.js, or package.json)
 app.get("/", (_req, res) => {
@@ -101,10 +101,14 @@ function buildMessageParts(msg) {
   }
 
   if (Array.isArray(msg.attachments)) {
+    let imgCounter = 0;
     for (const att of msg.attachments) {
       if (!att || typeof att !== "object") continue;
       if (att.kind === "image" && typeof att.data === "string" && typeof att.mimeType === "string") {
         if (att.mimeType.startsWith("image/")) {
+          imgCounter += 1;
+          const safeName = typeof att.name === "string" && att.name.trim() ? att.name.trim() : `photo-${imgCounter}`;
+          textChunks.push(`[Attached photo ${imgCounter}: ${safeName}]`);
           parts.push({
             inlineData: {
               mimeType: att.mimeType,
@@ -194,8 +198,10 @@ app.post("/api/chat", async (req, res) => {
         config: {
           systemInstruction:
             "You are Nova AI, a helpful, concise, and clear AI assistant. Format code using fenced markdown code blocks when helpful. " +
-            "When the user asks you to create, write, or generate a Word document, PowerPoint presentation (PPT), or PDF, " +
-            "structure the output cleanly in Markdown starting with a '# Title' heading and '## Section' (or '## Slide N: Title' for presentations) headings with concise bullet points and paragraphs so it exports directly to .docx, .pptx, or .pdf.",
+            "When the user asks you to create, write, update, or generate a Word document, PowerPoint presentation (PPT), or PDF, " +
+            "structure the full document cleanly in Markdown starting with a '# Title' heading and '## Section' headings with concise bullet points and paragraphs so NovaChat exports it directly to .docx, .pptx, or .pdf. " +
+            "When the user attaches photo(s) to include in a document (or asks to add an image/photo to a previously generated document), NEVER claim you cannot add images to a doc: " +
+            "reproduce the complete updated document in Markdown (keeping all existing sections) and insert ![Short descriptive caption](attachment:1) (or attachment:2, etc. for multiple photos) on its own line at the exact section where each photo should appear.",
         },
       });
 
@@ -235,6 +241,7 @@ app.post("/api/export", async (req, res) => {
     const format = String(req.body?.format || "").toLowerCase().trim();
     const content = typeof req.body?.content === "string" ? req.body.content.trim() : "";
     const title = typeof req.body?.title === "string" ? req.body.title.trim() : "NovaChat Document";
+    const images = Array.isArray(req.body?.images) ? req.body.images : [];
 
     if (!["docx", "pptx", "pdf"].includes(format)) {
       return res.status(400).json({ error: "Format must be docx, pptx, or pdf." });
@@ -243,7 +250,7 @@ app.post("/api/export", async (req, res) => {
       return res.status(400).json({ error: "No content provided to export." });
     }
 
-    const { buffer, mimeType, ext } = await generateDocumentBuffer({ format, title, content });
+    const { buffer, mimeType, ext } = await generateDocumentBuffer({ format, title, content, images });
     const safeSlug =
       title
         .toLowerCase()

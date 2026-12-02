@@ -458,13 +458,22 @@
     messagesList.classList.remove("hidden");
 
     chat.messages.forEach((msg, index) => {
-      const prevUserText =
+      const prevUserMsg =
         msg.role === "ai" && index > 0 && chat.messages[index - 1]?.role === "user"
-          ? chat.messages[index - 1].content
-          : "";
+          ? chat.messages[index - 1]
+          : null;
+      const prevFormat = getLastAiPreferredFormat(chat, index);
+      const hasPrevImages = Boolean(
+        prevUserMsg?.attachments?.some((att) => att.kind === "image")
+      );
+      const rowImages = msg.role === "ai" ? collectImagesForAiMessage(chat, index) : [];
       const row = createMessageRow(msg.role, msg.content, {
         attachments: msg.attachments,
-        preferredFormat: msg.preferredFormat || detectRequestedDocFormat(prevUserText),
+        images: rowImages,
+        msgIndex: index,
+        preferredFormat:
+          msg.preferredFormat ||
+          detectRequestedDocFormat(prevUserMsg?.content, prevFormat, hasPrevImages),
       });
       messagesList.appendChild(row);
     });
@@ -478,13 +487,114 @@
     exportMenuBtn.disabled = !chat || chat.messages.length === 0;
   }
 
-  function detectRequestedDocFormat(promptText) {
+  function getLastAiPreferredFormat(chat, beforeIndex = Infinity) {
+    if (!chat || !Array.isArray(chat.messages)) return null;
+    const limit = Math.min(beforeIndex, chat.messages.length);
+    for (let i = limit - 1; i >= 0; i -= 1) {
+      const msg = chat.messages[i];
+      if (msg.role === "ai" && msg.preferredFormat) {
+        return msg.preferredFormat;
+      }
+      if (msg.role === "ai" && i > 0 && chat.messages[i - 1]?.role === "user") {
+        const inferred = detectRequestedDocFormat(chat.messages[i - 1].content);
+        if (inferred) return inferred;
+      }
+    }
+    return null;
+  }
+
+  function collectImagesForAiMessage(chat, aiMsgIndex) {
+    if (!chat || !Array.isArray(chat.messages)) return [];
+    const limit = Math.min(aiMsgIndex, chat.messages.length);
+    const turnImages = [];
+
+    for (let i = limit - 1; i >= 0; i -= 1) {
+      const msg = chat.messages[i];
+      if (msg.role !== "user") break;
+      const imgs = (msg.attachments || []).filter(
+        (att) => att && att.kind === "image" && att.data && att.mimeType
+      );
+      if (imgs.length > 0) {
+        turnImages.unshift(...imgs);
+      }
+    }
+    if (turnImages.length > 0) return turnImages;
+
+    const prevUserText =
+      limit > 0 && chat.messages[limit - 1]?.role === "user"
+        ? String(chat.messages[limit - 1].content || "")
+        : "";
+    const aiText = aiMsgIndex < chat.messages.length ? String(chat.messages[aiMsgIndex]?.content || "") : "";
+    const mentionsPhoto =
+      /\b(photo|image|pic|picture|diagram|screenshot|figure|chart)\b/i.test(prevUserText) ||
+      /!\[[^\]]*\]\((?:attachment|image):\d+\)/i.test(aiText);
+
+    if (!mentionsPhoto) return [];
+
+    for (let i = limit - 1; i >= 0; i -= 1) {
+      const msg = chat.messages[i];
+      if (msg.role !== "user") continue;
+      const imgs = (msg.attachments || []).filter(
+        (att) => att && att.kind === "image" && att.data && att.mimeType
+      );
+      if (imgs.length > 0) return imgs;
+    }
+    return [];
+  }
+
+  function collectAllChatImages(chat) {
+    if (!chat || !Array.isArray(chat.messages)) return [];
+    const all = [];
+    for (const msg of chat.messages) {
+      if (msg.role !== "user" || !Array.isArray(msg.attachments)) continue;
+      for (const att of msg.attachments) {
+        if (att && att.kind === "image" && att.data && att.mimeType) {
+          all.push(att);
+        }
+      }
+    }
+    return all;
+  }
+
+  function getRowImages(row) {
+    const chat = getActiveChat();
+    if (!chat) return [];
+    const idxStr = row?.dataset?.msgIndex;
+    if (idxStr !== undefined && idxStr !== "") {
+      return collectImagesForAiMessage(chat, Number(idxStr));
+    }
+    return collectAllChatImages(chat);
+  }
+
+  function detectRequestedDocFormat(promptText, fallbackFormat = null, hasImageAttachment = false) {
     const p = String(promptText || "").toLowerCase();
     if (/\b(pptx|powerpoint|ppt|slide\s*deck|slides|presentation)\b/.test(p)) return "pptx";
-    if (/\b(docx|word\s*doc|word\s*document|ms\s*word|word\s*file|in\s+doc|as\s+(?:a\s+)?doc|\.doc)\b/.test(p)) {
+    if (
+      /\b(docx|word\s*doc|word\s*document|ms\s*word|word\s*file|given\s+doc|this\s+doc|the\s+doc|in\s+(?:the\s+)?doc|to\s+(?:the\s+)?doc|into\s+(?:the\s+)?doc|as\s+(?:a\s+)?doc|\.doc)\b/.test(
+        p
+      )
+    ) {
       return "docx";
     }
     if (/\bpdf\b/.test(p)) return "pdf";
+
+    if (
+      /\b(doc|document|file)\b/.test(p) &&
+      /\b(add|insert|include|put|embed|attach|update|edit|give|create|make|generate|export|download|send|with)\b/.test(
+        p
+      )
+    ) {
+      return fallbackFormat || "docx";
+    }
+
+    if (
+      fallbackFormat &&
+      hasImageAttachment &&
+      /\b(add|insert|include|put|embed|attach|update|this|photo|image|pic|picture)\b/.test(p)
+    ) {
+      return fallbackFormat;
+    }
+
     return null;
   }
 
@@ -532,7 +642,13 @@
     card.querySelector(".doc-file-name").textContent = filename;
     const dlBtn = card.querySelector(".doc-file-download-btn");
     dlBtn.addEventListener("click", () => {
-      downloadGeneratedDocument(format, docTitle, row.dataset.rawText || rawText, dlBtn);
+      downloadGeneratedDocument(
+        format,
+        docTitle,
+        row.dataset.rawText || rawText,
+        dlBtn,
+        getRowImages(row)
+      );
     });
 
     bubble.insertBefore(card, bubble.firstChild);
@@ -567,7 +683,13 @@
       return;
     }
 
-    await downloadGeneratedDocument(format, chat.title || "NovaChat Conversation", markdown, exportMenuBtn);
+    await downloadGeneratedDocument(
+      format,
+      chat.title || "NovaChat Conversation",
+      markdown,
+      exportMenuBtn,
+      collectAllChatImages(chat)
+    );
   }
 
   function slugifyTitle(title) {
@@ -591,17 +713,25 @@
     URL.revokeObjectURL(url);
   }
 
-  async function downloadGeneratedDocument(format, title, content, buttonEl) {
+  async function downloadGeneratedDocument(format, title, content, buttonEl, images = []) {
     const labelTarget = buttonEl?.querySelector("span") || buttonEl;
     const originalText = labelTarget ? labelTarget.textContent : "";
     if (buttonEl) buttonEl.disabled = true;
     if (labelTarget) labelTarget.textContent = "Generating...";
 
+    const exportImages = (Array.isArray(images) ? images : [])
+      .filter((img) => img && img.data && img.mimeType)
+      .map((img) => ({
+        name: img.name || "",
+        mimeType: img.mimeType,
+        data: img.data,
+      }));
+
     try {
       const response = await fetch("/api/export", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ format, title, content }),
+        body: JSON.stringify({ format, title, content, images: exportImages }),
       });
 
       if (!response.ok) {
@@ -631,10 +761,13 @@
   function createMessageRow(
     role,
     content,
-    { isTypingPlaceholder = false, attachments = [], preferredFormat = null } = {}
+    { isTypingPlaceholder = false, attachments = [], images = [], msgIndex = null, preferredFormat = null } = {}
   ) {
     const row = document.createElement("div");
     row.className = `message-row ${role}`;
+    if (msgIndex !== null && msgIndex !== undefined) {
+      row.dataset.msgIndex = String(msgIndex);
+    }
 
     if (role === "user") {
       row.innerHTML = `
@@ -712,7 +845,7 @@
         </div>
       `;
     } else {
-      contentEl.innerHTML = formatAIContent(content);
+      contentEl.innerHTML = formatAIContent(content, images);
       attachCodeCopyHandlers(contentEl);
       if (preferredFormat) {
         renderDocFileCard(row, preferredFormat, getActiveChat()?.title, content);
@@ -731,7 +864,7 @@
         const rawText = row.dataset.rawText || content;
         const chatTitle = getActiveChat()?.title || "NovaChat Document";
         if (format && rawText.trim()) {
-          downloadGeneratedDocument(format, chatTitle, rawText, btn);
+          downloadGeneratedDocument(format, chatTitle, rawText, btn, getRowImages(row));
         }
       });
     });
@@ -753,17 +886,12 @@
       }
 
       if (file.type.startsWith("image/")) {
-        if (file.size > MAX_IMAGE_BYTES) {
-          alert(`"${file.name}" is too large. Please keep images under 2.5 MB.`);
+        const normalized = await normalizeImageAttachment(file);
+        if (!normalized) {
+          alert(`Could not read "${file.name}". Please choose a PNG or JPEG image under 2.5 MB.`);
           continue;
         }
-        const base64 = await readFileAsBase64(file);
-        pendingAttachments.push({
-          kind: "image",
-          name: file.name || "image.png",
-          mimeType: file.type,
-          data: base64,
-        });
+        pendingAttachments.push(normalized);
       } else {
         if (file.size > MAX_TEXT_BYTES) {
           alert(`"${file.name}" is too large. Please keep text/code files under 100 KB.`);
@@ -793,6 +921,95 @@
       };
       reader.onerror = () => reject(reader.error);
       reader.readAsDataURL(file);
+    });
+  }
+
+  function normalizeImageAttachment(file) {
+    return new Promise((resolve) => {
+      const isDirectFormat = file.type === "image/png" || file.type === "image/jpeg";
+      if (isDirectFormat && file.size <= 900 * 1024) {
+        readFileAsBase64(file)
+          .then((data) =>
+            resolve({
+              kind: "image",
+              name: file.name || "image.png",
+              mimeType: file.type,
+              data,
+            })
+          )
+          .catch(() => resolve(null));
+        return;
+      }
+
+      const objectUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxDim = 1600;
+          let width = img.naturalWidth || 800;
+          let height = img.naturalHeight || 600;
+          if (width > maxDim || height > maxDim) {
+            const scale = Math.min(maxDim / width, maxDim / height);
+            width = Math.max(1, Math.round(width * scale));
+            height = Math.max(1, Math.round(height * scale));
+          }
+
+          const canvas = document.createElement("canvas");
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img, 0, 0, width, height);
+
+          // Export as JPEG for wide compatibility across docx, pptxgenjs, and pdfkit
+          let dataUrl = canvas.toDataURL("image/jpeg", 0.86);
+          if (dataUrl.length > MAX_IMAGE_BYTES * 1.4) {
+            dataUrl = canvas.toDataURL("image/jpeg", 0.7);
+          }
+          const commaIdx = dataUrl.indexOf(",");
+          const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+          resolve({
+            kind: "image",
+            name: (file.name || "photo").replace(/\.[^.]+$/, "") + ".jpg",
+            mimeType: "image/jpeg",
+            data: base64,
+          });
+        } catch {
+          if (isDirectFormat && file.size <= MAX_IMAGE_BYTES) {
+            readFileAsBase64(file)
+              .then((data) =>
+                resolve({
+                  kind: "image",
+                  name: file.name || "image.png",
+                  mimeType: file.type,
+                  data,
+                })
+              )
+              .catch(() => resolve(null));
+          } else {
+            resolve(null);
+          }
+        } finally {
+          URL.revokeObjectURL(objectUrl);
+        }
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        if (isDirectFormat && file.size <= MAX_IMAGE_BYTES) {
+          readFileAsBase64(file)
+            .then((data) =>
+              resolve({
+                kind: "image",
+                name: file.name || "image.png",
+                mimeType: file.type,
+                data,
+              })
+            )
+            .catch(() => resolve(null));
+        } else {
+          resolve(null);
+        }
+      };
+      img.src = objectUrl;
     });
   }
 
@@ -886,15 +1103,19 @@
     scrollToBottom(true);
 
     // Start Gemini streaming response
-    streamGeminiResponse(chat, detectRequestedDocFormat(text));
+    const prevFormat = getLastAiPreferredFormat(chat, chat.messages.length - 1);
+    const hasImageAtt = attachments.some((att) => att.kind === "image");
+    streamGeminiResponse(chat, detectRequestedDocFormat(text, prevFormat, hasImageAtt));
   }
 
   async function streamGeminiResponse(chat, preferredFormat = null) {
     setGeneratingState(true);
     activeAbortController = new AbortController();
 
+    const turnImages = collectImagesForAiMessage(chat, chat.messages.length);
     const aiRow = createMessageRow("ai", "", {
       isTypingPlaceholder: true,
+      images: turnImages,
       preferredFormat,
     });
     messagesList.appendChild(aiRow);
@@ -935,7 +1156,7 @@
         rafId = requestAnimationFrame(() => {
           rafId = null;
           contentEl.innerHTML =
-            formatAIContent(accumulated) + '<span class="streaming-cursor"></span>';
+            formatAIContent(accumulated, turnImages) + '<span class="streaming-cursor"></span>';
           aiRow.dataset.rawText = accumulated;
           scrollToBottom(true);
         });
@@ -1001,16 +1222,20 @@
       return;
     }
 
-    contentEl.innerHTML = formatAIContent(finalText);
-    attachCodeCopyHandlers(contentEl);
-    aiRow.dataset.rawText = finalText;
-    actionsEl.classList.remove("hidden");
-
+    const msgIndex = chat.messages.length;
     chat.messages.push({
       role: "ai",
       content: finalText,
       ...(preferredFormat ? { preferredFormat } : {}),
     });
+    const rowImages = collectImagesForAiMessage(chat, msgIndex);
+    aiRow.dataset.msgIndex = String(msgIndex);
+
+    contentEl.innerHTML = formatAIContent(finalText, rowImages);
+    attachCodeCopyHandlers(contentEl);
+    aiRow.dataset.rawText = finalText;
+    actionsEl.classList.remove("hidden");
+
     chat.updatedAt = Date.now();
     saveConversations();
 
@@ -1018,7 +1243,7 @@
       const docTitle = extractDocTitle(finalText, chat.title);
       const cardBtn = renderDocFileCard(aiRow, preferredFormat, docTitle, finalText);
       // Automatically download the requested Word/PPT/PDF file right when ready
-      downloadGeneratedDocument(preferredFormat, docTitle, finalText, cardBtn);
+      downloadGeneratedDocument(preferredFormat, docTitle, finalText, cardBtn, rowImages);
     }
 
     scrollToBottom(false);
@@ -1033,15 +1258,19 @@
     if (!trimmed) {
       aiRow.remove();
     } else {
-      contentEl.innerHTML = formatAIContent(trimmed);
-      attachCodeCopyHandlers(contentEl);
-      aiRow.dataset.rawText = trimmed;
-      actionsEl.classList.remove("hidden");
+      const msgIndex = chat.messages.length;
       chat.messages.push({
         role: "ai",
         content: trimmed,
         ...(preferredFormat ? { preferredFormat } : {}),
       });
+      const rowImages = collectImagesForAiMessage(chat, msgIndex);
+      aiRow.dataset.msgIndex = String(msgIndex);
+
+      contentEl.innerHTML = formatAIContent(trimmed, rowImages);
+      attachCodeCopyHandlers(contentEl);
+      aiRow.dataset.rawText = trimmed;
+      actionsEl.classList.remove("hidden");
       chat.updatedAt = Date.now();
       saveConversations();
       if (preferredFormat) {
@@ -1094,10 +1323,11 @@
     return html;
   }
 
-  function formatAIContent(rawText) {
+  function formatAIContent(rawText, images = []) {
     const codeBlocks = [];
+    const imageBlocks = [];
     // Extract fenced code blocks first so their contents aren't altered
-    const withPlaceholders = rawText.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    const withCodePlaceholders = rawText.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => {
       const idx = codeBlocks.length;
       const safeLang = escapeHtml(lang || "code");
       const safeCode = escapeHtml(code.replace(/\n$/, ""));
@@ -1112,6 +1342,26 @@
       );
       return `\n__CODE_BLOCK_${idx}__\n`;
     });
+
+    const withPlaceholders = withCodePlaceholders.replace(
+      /!\[([^\]]*)\]\((?:attachment|image):(\d+)\)/gi,
+      (_, caption, num) => {
+        const idx = imageBlocks.length;
+        const img = Array.isArray(images) ? images[Number(num) - 1] : null;
+        const safeCap = escapeHtml(caption.trim() || img?.name || `Attached image ${num}`);
+        if (img && img.data && img.mimeType) {
+          imageBlocks.push(
+            `<figure class="ai-inline-figure">` +
+              `<img src="data:${escapeHtml(img.mimeType)};base64,${img.data}" alt="${safeCap}" />` +
+              (caption.trim() ? `<figcaption>${safeCap}</figcaption>` : "") +
+            `</figure>`
+          );
+        } else {
+          imageBlocks.push(`<p class="ai-inline-figure-fallback">[Image: ${safeCap}]</p>`);
+        }
+        return `\n__IMG_BLOCK_${idx}__\n`;
+      }
+    );
 
     const lines = withPlaceholders.split(/\r?\n/);
     const htmlParts = [];
@@ -1148,6 +1398,14 @@
         flushParagraph();
         flushList();
         htmlParts.push(codeBlocks[Number(codeMatch[1])]);
+        continue;
+      }
+
+      const imgMatch = trimmed.match(/^__IMG_BLOCK_(\d+)__$/);
+      if (imgMatch) {
+        flushParagraph();
+        flushList();
+        htmlParts.push(imageBlocks[Number(imgMatch[1])]);
         continue;
       }
 

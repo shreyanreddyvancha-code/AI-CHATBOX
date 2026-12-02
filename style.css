@@ -1055,6 +1055,36 @@ textarea {
   color: var(--text-secondary);
 }
 
+.ai-inline-figure {
+  margin: 12px 0;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.03);
+  text-align: center;
+}
+
+.ai-inline-figure img {
+  display: block;
+  max-width: 100%;
+  max-height: 280px;
+  margin: 0 auto;
+  border-radius: 8px;
+  object-fit: contain;
+}
+
+.ai-inline-figure figcaption {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-style: italic;
+}
+
+.ai-inline-figure-fallback {
+  font-style: italic;
+  color: var(--text-secondary);
+}
+
 .main-content.drag-over::after {
   content: "Drop image or file to attach";
   position: fixed;
