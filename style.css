@@ -456,6 +456,43 @@ textarea {
   cursor: not-allowed;
 }
 
+.top-toggle-btn.active {
+  background-color: var(--accent-soft);
+  border-color: rgba(16, 185, 129, 0.45);
+  color: var(--accent);
+}
+
+.top-select {
+  appearance: none;
+  padding-right: 22px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='11' height='11' viewBox='0 0 24 24' fill='none' stroke='%239ca3b5' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 7px center;
+  outline: none;
+}
+
+.top-select option {
+  background-color: #171a23;
+  color: var(--text-primary);
+}
+
+.persona-select {
+  background-color: rgba(255, 255, 255, 0.06);
+  color: var(--text-secondary);
+  border-color: var(--border-subtle);
+}
+
+.export-divider {
+  height: 1px;
+  margin: 4px 2px;
+  background-color: var(--border-subtle);
+}
+
+.export-option:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .export-menu-wrap {
   position: relative;
 }
@@ -1083,6 +1120,116 @@ textarea {
 .ai-inline-figure-fallback {
   font-style: italic;
   color: var(--text-secondary);
+}
+
+/* Markdown Tables in AI Bubbles */
+.ai-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 12px 0;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+}
+
+.ai-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+  text-align: left;
+}
+
+.ai-table th {
+  padding: 9px 12px;
+  background-color: rgba(16, 185, 129, 0.14);
+  color: #ffffff;
+  font-weight: 600;
+  border-bottom: 1px solid var(--border-medium);
+  white-space: nowrap;
+}
+
+.ai-table td {
+  padding: 8px 12px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.ai-table tbody tr:nth-child(even) td {
+  background-color: rgba(255, 255, 255, 0.025);
+}
+
+/* Web Search Grounding Citations */
+.grounding-sources {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.grounding-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-right: 2px;
+}
+
+.grounding-source-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 240px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border-subtle);
+  color: var(--accent);
+  font-size: 11.5px;
+  text-decoration: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.grounding-source-pill:hover {
+  background-color: var(--accent-soft);
+  border-color: rgba(16, 185, 129, 0.45);
+}
+
+/* User Message Edit Button & Voice Mic State */
+.user-msg-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 4px;
+  opacity: 0;
+  transition: opacity var(--transition-fast);
+}
+
+.message-row.user:hover .user-msg-actions,
+.message-row.user:focus-within .user-msg-actions {
+  opacity: 1;
+}
+
+.voice-btn.recording {
+  color: #f87171;
+  background-color: rgba(248, 113, 113, 0.16);
+  animation: micPulse 1.2s infinite ease-in-out;
+}
+
+.msg-action-btn.speaking {
+  color: var(--accent);
+  background-color: var(--accent-soft);
+}
+
+@keyframes micPulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(248, 113, 113, 0.45);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(248, 113, 113, 0);
+  }
 }
 
 .main-content.drag-over::after {

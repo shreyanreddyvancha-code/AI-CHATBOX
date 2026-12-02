@@ -1,5 +1,20 @@
 import { createRequire } from "node:module";
-import { AlignmentType, Document, HeadingLevel, ImageRun, Packer, Paragraph, TextRun } from "docx";
+import JSZip from "jszip";
+import {
+  AlignmentType,
+  BorderStyle,
+  Document,
+  HeadingLevel,
+  ImageRun,
+  Packer,
+  Paragraph,
+  ShadingType,
+  Table,
+  TableCell,
+  TableRow,
+  TextRun,
+  WidthType,
+} from "docx";
 import PDFDocument from "pdfkit";
 
 const require = createRequire(import.meta.url);
@@ -135,9 +150,53 @@ function fitDimensions(origW, origH, maxW, maxH, maxUpscale = 2) {
   };
 }
 
+function decodeXmlEntities(str) {
+  return String(str || "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'");
+}
+
+/**
+ * Extract readable plain text and Markdown tables from an uploaded .docx Buffer.
+ */
+export async function extractTextFromDocx(buffer) {
+  const zip = await JSZip.loadAsync(buffer);
+  const docFile = zip.file("word/document.xml");
+  if (!docFile) {
+    throw new Error("Invalid Word (.docx) file: missing word/document.xml.");
+  }
+  const xml = await docFile.async("string");
+  const lines = [];
+  const paragraphs = xml.match(/<w:p[\s>][\s\S]*?<\/w:p>/g) || [];
+  for (const pXml of paragraphs) {
+    const runs = [...pXml.matchAll(/<w:t[^>]*>([\s\S]*?)<\/w:t>/g)].map((m) =>
+      decodeXmlEntities(m[1])
+    );
+    const joined = runs.join("").trim();
+    if (joined) lines.push(joined);
+  }
+  return lines.join("\n\n");
+}
+
+function splitTableCells(rowLine) {
+  let s = rowLine.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|")) s = s.slice(0, -1);
+  return s.split("|").map((c) => cleanInline(c));
+}
+
+function isTableSeparatorLine(line) {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|") && !/^[-:\s]+$/.test(trimmed)) return false;
+  return /^\|?(\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(trimmed);
+}
+
 /**
  * Parse markdown into structured blocks:
- * heading | numbered | bullet | paragraph | code | image
+ * heading | numbered | bullet | table | paragraph | code | image
  */
 function parseMarkdownBlocks(markdown, imageCount = 0) {
   const blocks = [];
@@ -162,6 +221,7 @@ function parseMarkdownBlocks(markdown, imageCount = 0) {
 
   const lines = withoutImages.split("\n");
   let paragraphBuf = [];
+  let tableBuf = [];
 
   const flushParagraph = () => {
     if (paragraphBuf.length === 0) return;
@@ -169,13 +229,44 @@ function parseMarkdownBlocks(markdown, imageCount = 0) {
     paragraphBuf = [];
   };
 
+  const flushTable = () => {
+    if (tableBuf.length === 0) return;
+    const rawLines = tableBuf.slice();
+    tableBuf = [];
+
+    const sepIdx = rawLines.findIndex((l) => isTableSeparatorLine(l));
+    const dataLines = rawLines.filter((l) => !isTableSeparatorLine(l)).map(splitTableCells);
+    if (dataLines.length === 0) return;
+
+    const colCount = Math.max(...dataLines.map((r) => r.length), 1);
+    const normalizeRow = (r) =>
+      Array.from({ length: colCount }, (_, i) => (r[i] !== undefined ? r[i] : ""));
+
+    const headers = sepIdx > 0 ? normalizeRow(dataLines[0]) : [];
+    const bodyStart = sepIdx > 0 ? 1 : 0;
+    const rows = dataLines.slice(bodyStart).map(normalizeRow);
+
+    if (headers.length > 0 || rows.length > 0) {
+      blocks.push({ type: "table", headers, rows });
+    }
+  };
+
   for (const line of lines) {
     const trimmed = line.trim();
 
     if (!trimmed) {
       flushParagraph();
+      flushTable();
       continue;
     }
+
+    if (trimmed.startsWith("|") && trimmed.includes("|", 1)) {
+      flushParagraph();
+      tableBuf.push(trimmed);
+      continue;
+    }
+
+    flushTable();
 
     const codeMatch = trimmed.match(/^__DOC_CODE_(\d+)__$/);
     if (codeMatch) {
@@ -195,24 +286,6 @@ function parseMarkdownBlocks(markdown, imageCount = 0) {
 
     if (/^([-*_])\1{2,}$/.test(trimmed)) {
       flushParagraph();
-      continue;
-    }
-
-    if (/^\|?[\s:-]+\|[\s|:-]*$/.test(trimmed)) {
-      flushParagraph();
-      continue;
-    }
-
-    if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
-      flushParagraph();
-      const cells = trimmed
-        .slice(1, -1)
-        .split("|")
-        .map((c) => cleanInline(c))
-        .filter(Boolean);
-      if (cells.length > 0) {
-        blocks.push({ type: "paragraph", text: cells.join("  —  ") });
-      }
       continue;
     }
 
@@ -245,6 +318,7 @@ function parseMarkdownBlocks(markdown, imageCount = 0) {
   }
 
   flushParagraph();
+  flushTable();
 
   // Ensure any attached images not explicitly referenced in text are still included
   if (imageCount > 0) {
@@ -328,6 +402,66 @@ export async function generateDocxBuffer({ title, content, images = [] }) {
           spacing: { after: 80 },
         })
       );
+    } else if (block.type === "table") {
+      const tableRows = [];
+      const cellBorders = {
+        top: { style: BorderStyle.SINGLE, size: 4, color: "D1D5DB" },
+        bottom: { style: BorderStyle.SINGLE, size: 4, color: "D1D5DB" },
+        left: { style: BorderStyle.SINGLE, size: 4, color: "D1D5DB" },
+        right: { style: BorderStyle.SINGLE, size: 4, color: "D1D5DB" },
+      };
+
+      if (block.headers.length > 0) {
+        tableRows.push(
+          new TableRow({
+            tableHeader: true,
+            children: block.headers.map(
+              (cellText) =>
+                new TableCell({
+                  borders: cellBorders,
+                  shading: { type: ShadingType.CLEAR, color: "auto", fill: "0F172A" },
+                  margins: { top: 90, bottom: 90, left: 130, right: 130 },
+                  children: [
+                    new Paragraph({
+                      children: [new TextRun({ text: cellText || " ", bold: true, size: 20, color: "FFFFFF" })],
+                    }),
+                  ],
+                })
+            ),
+          })
+        );
+      }
+
+      block.rows.forEach((rowCells, rIdx) => {
+        const fill = rIdx % 2 === 1 ? "F8FAFC" : "FFFFFF";
+        tableRows.push(
+          new TableRow({
+            children: rowCells.map(
+              (cellText) =>
+                new TableCell({
+                  borders: cellBorders,
+                  shading: { type: ShadingType.CLEAR, color: "auto", fill },
+                  margins: { top: 80, bottom: 80, left: 130, right: 130 },
+                  children: [
+                    new Paragraph({
+                      children: parseBoldRuns(cellText || " ", { size: 20, color: "1F2937" }),
+                    }),
+                  ],
+                })
+            ),
+          })
+        );
+      });
+
+      if (tableRows.length > 0) {
+        children.push(
+          new Table({
+            width: { size: 100, type: WidthType.PERCENTAGE },
+            rows: tableRows,
+          })
+        );
+        children.push(new Paragraph({ text: "", spacing: { after: 100 } }));
+      }
     } else if (block.type === "image") {
       const img = decodedImages[block.index];
       if (img) {
@@ -395,21 +529,61 @@ export async function generateDocxBuffer({ title, content, images = [] }) {
 // PowerPoint (.pptx) Generator
 // ============================================================================
 
-export async function generatePptxBuffer({ title, content, images = [] }) {
+const SLIDE_THEMES = {
+  dark: {
+    BG: "0F1117",
+    CARD: "171A23",
+    ACCENT: "10B981",
+    TEXT: "EEF1F7",
+    BODY: "D8DEE9",
+    MUTED: "9CA3B5",
+    BORDER: "262B3B",
+    CODE: "6EE7B7",
+    TBL_HDR_BG: "10B981",
+    TBL_HDR_TXT: "052E20",
+    TBL_ROW_ALT: "1D2230",
+  },
+  light: {
+    BG: "F8FAFC",
+    CARD: "FFFFFF",
+    ACCENT: "059669",
+    TEXT: "0F172A",
+    BODY: "1E293B",
+    MUTED: "64748B",
+    BORDER: "CBD5E1",
+    CODE: "047857",
+    TBL_HDR_BG: "059669",
+    TBL_HDR_TXT: "FFFFFF",
+    TBL_ROW_ALT: "F1F5F9",
+  },
+  academic: {
+    BG: "0B192C",
+    CARD: "12263F",
+    ACCENT: "38BDF8",
+    TEXT: "F8FAFC",
+    BODY: "E2E8F0",
+    MUTED: "94A3B8",
+    BORDER: "1E3A5F",
+    CODE: "7DD3FC",
+    TBL_HDR_BG: "0284C7",
+    TBL_HDR_TXT: "FFFFFF",
+    TBL_ROW_ALT: "17304F",
+  },
+};
+
+export async function generatePptxBuffer({ title, content, images = [], theme = "dark" }) {
   const decodedImages = decodeExportImages(images);
   const blocks = parseMarkdownBlocks(content, decodedImages.length);
   const deckTitle = inferTitle(blocks, title);
+  const palette = SLIDE_THEMES[theme] || SLIDE_THEMES.dark;
 
   const pptx = new PptxGen();
   pptx.layout = "LAYOUT_16x9";
   pptx.title = deckTitle;
   pptx.author = "NovaChat AI";
 
-  const BG = "0F1117";
-  const CARD = "171A23";
-  const ACCENT = "10B981";
-  const TEXT = "EEF1F7";
-  const MUTED = "9CA3B5";
+  const { BG, CARD, ACCENT, TEXT, BODY, MUTED, BORDER, CODE, TBL_HDR_BG, TBL_HDR_TXT, TBL_ROW_ALT } =
+    palette;
 
   // Cover slide
   const cover = pptx.addSlide();
@@ -453,22 +627,27 @@ export async function generatePptxBuffer({ title, content, images = [] }) {
     if (block.type === "heading" && block.level <= 3) {
       if (
         currentSection &&
-        (currentSection.items.length > 0 || currentSection.images.length > 0 || currentSection.title)
+        (currentSection.items.length > 0 ||
+          currentSection.images.length > 0 ||
+          currentSection.tables.length > 0 ||
+          currentSection.title)
       ) {
         sections.push(currentSection);
       }
-      currentSection = { title: block.text, items: [], images: [] };
+      currentSection = { title: block.text, items: [], images: [], tables: [] };
       return;
     }
 
     if (!currentSection) {
-      currentSection = { title: deckTitle, items: [], images: [] };
+      currentSection = { title: deckTitle, items: [], images: [], tables: [] };
     }
 
     if (block.type === "bullet") {
       currentSection.items.push({ text: cleanInline(block.text), bullet: true });
     } else if (block.type === "numbered") {
       currentSection.items.push({ text: `${block.number} ${cleanInline(block.text)}`, bullet: false });
+    } else if (block.type === "table") {
+      currentSection.tables.push({ headers: block.headers, rows: block.rows });
     } else if (block.type === "image") {
       const img = decodedImages[block.index];
       if (img) {
@@ -483,7 +662,10 @@ export async function generatePptxBuffer({ title, content, images = [] }) {
 
   if (
     currentSection &&
-    (currentSection.items.length > 0 || currentSection.images.length > 0 || currentSection.title)
+    (currentSection.items.length > 0 ||
+      currentSection.images.length > 0 ||
+      currentSection.tables.length > 0 ||
+      currentSection.title)
   ) {
     sections.push(currentSection);
   }
@@ -493,6 +675,7 @@ export async function generatePptxBuffer({ title, content, images = [] }) {
       title: "Overview",
       items: [{ text: cleanInline(content).slice(0, 600) || "No content", bullet: false }],
       images: [],
+      tables: [],
     });
   }
 
@@ -527,7 +710,7 @@ export async function generatePptxBuffer({ title, content, images = [] }) {
       w: 8.8,
       h: 3.9,
       fill: { color: CARD },
-      line: { color: "262B3B", width: 1 },
+      line: { color: BORDER, width: 1 },
       rectRadius: 0.12,
     });
     slide.addText(`${deckTitle}  •  Slide ${slideNum}`, {
@@ -578,7 +761,7 @@ export async function generatePptxBuffer({ title, content, images = [] }) {
 
   for (const section of sections) {
     const chunks = [];
-    if (section.items.length === 0 && section.images.length === 0) {
+    if (section.items.length === 0 && section.images.length === 0 && section.tables.length === 0) {
       chunks.push([]);
     } else {
       for (let i = 0; i < section.items.length; i += MAX_ITEMS_PER_SLIDE) {
@@ -600,7 +783,7 @@ export async function generatePptxBuffer({ title, content, images = [] }) {
             bullet: item.bullet ? { code: "2022", color: ACCENT } : false,
             fontSize: item.code ? 12 : pairedImage ? 13.5 : 15,
             fontFace: item.code ? "Courier New" : "Arial",
-            color: item.code ? "6EE7B7" : "D8DEE9",
+            color: item.code ? CODE : BODY,
             paraSpaceAfter: 9,
           },
         }));
@@ -621,10 +804,56 @@ export async function generatePptxBuffer({ title, content, images = [] }) {
       }
     });
 
+    for (const tbl of section.tables) {
+      const MAX_ROWS_PER_SLIDE = 7;
+      const bodyRows = tbl.rows.length > 0 ? tbl.rows : [[]];
+      for (let r = 0; r < bodyRows.length; r += MAX_ROWS_PER_SLIDE) {
+        const rowSlice = bodyRows.slice(r, r + MAX_ROWS_PER_SLIDE).filter((x) => x.length > 0);
+        const headingText =
+          chunks.length === 0 && r === 0 ? section.title : `${section.title} (Table)`;
+        const slide = createStyledSlide(headingText);
+        const pptxRows = [];
+
+        if (tbl.headers.length > 0) {
+          pptxRows.push(
+            tbl.headers.map((h) => ({
+              text: h || " ",
+              options: { bold: true, fill: { color: TBL_HDR_BG }, color: TBL_HDR_TXT },
+            }))
+          );
+        }
+
+        rowSlice.forEach((rowCells, idx) => {
+          const rowFill = idx % 2 === 1 ? TBL_ROW_ALT : CARD;
+          pptxRows.push(
+            rowCells.map((c) => ({
+              text: cleanInline(c) || " ",
+              options: { fill: { color: rowFill }, color: BODY },
+            }))
+          );
+        });
+
+        if (pptxRows.length > 0) {
+          slide.addTable(pptxRows, {
+            x: 0.85,
+            y: 1.4,
+            w: 8.3,
+            fontFace: "Arial",
+            fontSize: 11.5,
+            border: { pt: 1, color: BORDER },
+            margin: [5, 7, 5, 7],
+            valign: "middle",
+          });
+        }
+      }
+    }
+
     while (imgCursor < section.images.length) {
       const imgEntry = section.images[imgCursor++];
       const slide = createStyledSlide(
-        chunks.length === 0 && imgCursor === 1 ? section.title : `${section.title} (Visual)`
+        chunks.length === 0 && section.tables.length === 0 && imgCursor === 1
+          ? section.title
+          : `${section.title} (Visual)`
       );
       addFittedSlideImage(slide, imgEntry, 1.1, 1.4, 7.8, 3.45);
     }
@@ -636,6 +865,54 @@ export async function generatePptxBuffer({ title, content, images = [] }) {
 // ============================================================================
 // PDF (.pdf) Generator
 // ============================================================================
+
+function drawPdfTable(doc, headers, rows) {
+  const colCount = Math.max(headers.length, rows[0]?.length || 0, 1);
+  const startX = doc.page.margins.left;
+  const maxW = doc.page.width - doc.page.margins.left - doc.page.margins.right;
+  const colW = maxW / colCount;
+  const padX = 6;
+  const padY = 5;
+
+  const drawRow = (cells, isHeader, rowIdx) => {
+    doc.font(isHeader ? "Helvetica-Bold" : "Helvetica").fontSize(9.5);
+    const heights = cells.map((c) =>
+      doc.heightOfString(cleanInline(c) || " ", { width: Math.max(20, colW - padX * 2) })
+    );
+    const rowH = Math.max(...heights, 14) + padY * 2;
+    const bottomLimit = doc.page.height - doc.page.margins.bottom;
+    if (doc.y + rowH > bottomLimit) {
+      doc.addPage();
+    }
+    const y = doc.y;
+    const bgColor = isHeader ? "#0F172A" : rowIdx % 2 === 1 ? "#F8FAFC" : "#FFFFFF";
+    const textColor = isHeader ? "#FFFFFF" : "#1F2937";
+
+    for (let c = 0; c < colCount; c += 1) {
+      const x = startX + c * colW;
+      doc.save();
+      doc.rect(x, y, colW, rowH).fillAndStroke(bgColor, "#CBD5E1");
+      doc.restore();
+      doc
+        .font(isHeader ? "Helvetica-Bold" : "Helvetica")
+        .fontSize(9.5)
+        .fillColor(textColor)
+        .text(cleanInline(cells[c] || ""), x + padX, y + padY, {
+          width: Math.max(20, colW - padX * 2),
+        });
+    }
+    doc.x = startX;
+    doc.y = y + rowH;
+  };
+
+  doc.moveDown(0.25);
+  if (headers.length > 0) {
+    drawRow(headers, true, 0);
+  }
+  rows.forEach((rowCells, idx) => drawRow(rowCells, false, idx));
+  doc.x = startX;
+  doc.moveDown(0.5);
+}
 
 export function generatePdfBuffer({ title, content, images = [] }) {
   return new Promise((resolve, reject) => {
@@ -705,6 +982,8 @@ export function generatePdfBuffer({ title, content, images = [] }) {
             lineGap: 3,
           });
         doc.moveDown(0.2);
+      } else if (block.type === "table") {
+        drawPdfTable(doc, block.headers, block.rows);
       } else if (block.type === "image") {
         const img = decodedImages[block.index];
         if (img && img.pdfSupported) {
@@ -756,7 +1035,7 @@ export function generatePdfBuffer({ title, content, images = [] }) {
   });
 }
 
-export async function generateDocumentBuffer({ format, title, content, images = [] }) {
+export async function generateDocumentBuffer({ format, title, content, images = [], theme = "dark" }) {
   const normalized = String(format || "").toLowerCase();
   if (normalized === "docx") {
     return {
@@ -767,7 +1046,7 @@ export async function generateDocumentBuffer({ format, title, content, images = 
   }
   if (normalized === "pptx") {
     return {
-      buffer: await generatePptxBuffer({ title, content, images }),
+      buffer: await generatePptxBuffer({ title, content, images, theme }),
       mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
       ext: "pptx",
     };

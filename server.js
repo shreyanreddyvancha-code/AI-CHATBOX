@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import { GoogleGenAI } from "@google/genai";
-import { generateDocumentBuffer } from "./documentGenerator.js";
+import { extractTextFromDocx, generateDocumentBuffer } from "./documentGenerator.js";
 
 // Prefer IPv4 on Windows to prevent transient Node fetch/undici IPv6 timeouts
 dns.setDefaultResultOrder("ipv4first");
@@ -92,6 +92,25 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
+const PERSONA_PROMPTS = {
+  general: "You are Nova AI, a helpful, concise, and clear AI assistant.",
+  "lab-report":
+    "You are Nova AI in Academic & Lab Report mode. Structure technical or academic reports formally with a '# Title' heading and numbered sections (Abstract, Objective, Components/Tools, Implementation, Observation Table in Markdown when appropriate, and Conclusion).",
+  presentation:
+    "You are Nova AI in Presentation Designer mode. Organize your response as a crisp slide deck starting with '# Deck Title' and '## Slide N: Title' sections, keeping 3 to 5 concise bullets per slide and Markdown tables where comparisons help.",
+  coder:
+    "You are Nova AI in Senior Software Engineer mode. Provide clean, modular, bug-free code in fenced markdown blocks with concise implementation notes.",
+  tutor:
+    "You are Nova AI in Tutor mode. Explain topics step-by-step from first principles with clear examples, Markdown comparison tables, and intuitive analogies.",
+};
+
+const DOC_AND_PHOTO_RULES =
+  " Format code using fenced markdown code blocks and tabular data using Markdown tables when helpful. " +
+  "When the user asks you to create, write, update, or generate a Word document, PowerPoint presentation (PPT), or PDF, " +
+  "structure the full document cleanly in Markdown starting with a '# Title' heading and '## Section' headings with concise bullet points, tables, and paragraphs so NovaChat exports it directly to .docx, .pptx, or .pdf. " +
+  "When the user attaches photo(s) to include in a document (or asks to add an image/photo to a previously generated document), NEVER claim you cannot add images to a doc: " +
+  "reproduce the complete updated document in Markdown (keeping all existing sections) and insert ![Short descriptive caption](attachment:1) (or attachment:2, etc. for multiple photos) on its own line at the exact section where each photo should appear.";
+
 function buildMessageParts(msg) {
   const parts = [];
   const textChunks = [];
@@ -116,6 +135,15 @@ function buildMessageParts(msg) {
             },
           });
         }
+      } else if (att.kind === "pdf" && typeof att.data === "string") {
+        const safeName = typeof att.name === "string" && att.name.trim() ? att.name.trim() : "document.pdf";
+        textChunks.push(`[Attached PDF document: ${safeName}]`);
+        parts.push({
+          inlineData: {
+            mimeType: "application/pdf",
+            data: att.data,
+          },
+        });
       } else if (att.kind === "text" && typeof att.text === "string") {
         const safeName = typeof att.name === "string" ? att.name : "attachment.txt";
         textChunks.push(`[Attached file: ${safeName}]\n\`\`\`\n${att.text}\n\`\`\``);
@@ -126,11 +154,35 @@ function buildMessageParts(msg) {
   if (textChunks.length > 0) {
     parts.unshift({ text: textChunks.join("\n\n") });
   } else if (parts.length > 0) {
-    parts.unshift({ text: "Please describe or help with this image." });
+    parts.unshift({ text: "Please describe or help with this attachment." });
   }
 
   return parts;
 }
+
+app.post("/api/parse-file", async (req, res) => {
+  try {
+    const name = typeof req.body?.name === "string" ? req.body.name.trim() : "document.docx";
+    const data = typeof req.body?.data === "string" ? req.body.data.trim() : "";
+    if (!data) {
+      return res.status(400).json({ error: "No file data provided." });
+    }
+    const rawB64 = data.includes(",") ? data.slice(data.indexOf(",") + 1) : data;
+    const buffer = Buffer.from(rawB64, "base64");
+    const extracted = await extractTextFromDocx(buffer);
+    const trimmed = extracted.trim();
+    if (!trimmed) {
+      return res.status(400).json({ error: `No readable text found inside "${name}".` });
+    }
+    res.json({
+      name,
+      text: trimmed.slice(0, 60000),
+    });
+  } catch (err) {
+    console.error("File parse error:", err);
+    res.status(400).json({ error: err?.message || "Could not read .docx file." });
+  }
+});
 
 app.post("/api/chat", async (req, res) => {
   const apiKey = getApiKey();
@@ -142,6 +194,10 @@ app.post("/api/chat", async (req, res) => {
 
   const rawModel = typeof req.body?.model === "string" ? req.body.model.trim() : "";
   const selectedModel = ALLOWED_MODELS.includes(rawModel) ? rawModel : GEMINI_MODEL;
+  const rawPersona = typeof req.body?.persona === "string" ? req.body.persona.trim() : "general";
+  const personaKey = PERSONA_PROMPTS[rawPersona] ? rawPersona : "general";
+  let useWebSearch = Boolean(req.body?.webSearch);
+  const systemInstruction = PERSONA_PROMPTS[personaKey] + DOC_AND_PHOTO_RULES;
 
   const rawMessages = Array.isArray(req.body?.messages) ? req.body.messages : [];
   const contents = rawMessages
@@ -186,24 +242,24 @@ app.post("/api/chat", async (req, res) => {
 
   let lastError = null;
   let emittedAnyChunk = false;
+  let searchFallbackNotice = false;
 
   for (let i = 0; i < fallbacks.length; i += 1) {
     if (clientClosed) break;
     const modelName = fallbacks[i];
 
     try {
+      const config = {
+        systemInstruction,
+        ...(useWebSearch ? { tools: [{ googleSearch: {} }] } : {}),
+      };
       const stream = await ai.models.generateContentStream({
         model: modelName,
         contents,
-        config: {
-          systemInstruction:
-            "You are Nova AI, a helpful, concise, and clear AI assistant. Format code using fenced markdown code blocks when helpful. " +
-            "When the user asks you to create, write, update, or generate a Word document, PowerPoint presentation (PPT), or PDF, " +
-            "structure the full document cleanly in Markdown starting with a '# Title' heading and '## Section' headings with concise bullet points and paragraphs so NovaChat exports it directly to .docx, .pptx, or .pdf. " +
-            "When the user attaches photo(s) to include in a document (or asks to add an image/photo to a previously generated document), NEVER claim you cannot add images to a doc: " +
-            "reproduce the complete updated document in Markdown (keeping all existing sections) and insert ![Short descriptive caption](attachment:1) (or attachment:2, etc. for multiple photos) on its own line at the exact section where each photo should appear.",
-        },
+        config,
       });
+
+      const sourcesMap = new Map();
 
       for await (const chunk of stream) {
         if (clientClosed) break;
@@ -212,6 +268,25 @@ app.post("/api/chat", async (req, res) => {
           emittedAnyChunk = true;
           sendEvent({ text });
         }
+        const gChunks = chunk.candidates?.[0]?.groundingMetadata?.groundingChunks;
+        if (Array.isArray(gChunks)) {
+          for (const gc of gChunks) {
+            const uri = gc?.web?.uri;
+            if (uri && !sourcesMap.has(uri)) {
+              sourcesMap.set(uri, {
+                uri,
+                title: gc?.web?.title || uri,
+              });
+            }
+          }
+        }
+      }
+
+      if (sourcesMap.size > 0) {
+        sendEvent({ sources: Array.from(sourcesMap.values()).slice(0, 8) });
+      }
+      if (searchFallbackNotice) {
+        sendEvent({ searchFallback: true });
       }
 
       sendEvent({ done: true, model: modelName });
@@ -223,6 +298,15 @@ app.post("/api/chat", async (req, res) => {
         `Gemini attempt ${i + 1} (${modelName}) failed (${err?.status || err?.cause?.code || "error"}):`,
         err?.message || err
       );
+
+      // If Web Search grounding hit quota/plan limits, fall back cleanly to standard Gemini
+      if (!emittedAnyChunk && useWebSearch && (err?.status === 429 || err?.status === 400 || err?.status === 403)) {
+        useWebSearch = false;
+        searchFallbackNotice = true;
+        i -= 1; // retry current model without search tool
+        await sleep(250);
+        continue;
+      }
 
       if (emittedAnyChunk || !isRetryableError(err)) {
         break;
@@ -242,6 +326,7 @@ app.post("/api/export", async (req, res) => {
     const content = typeof req.body?.content === "string" ? req.body.content.trim() : "";
     const title = typeof req.body?.title === "string" ? req.body.title.trim() : "NovaChat Document";
     const images = Array.isArray(req.body?.images) ? req.body.images : [];
+    const theme = String(req.body?.theme || "dark").toLowerCase().trim();
 
     if (!["docx", "pptx", "pdf"].includes(format)) {
       return res.status(400).json({ error: "Format must be docx, pptx, or pdf." });
@@ -250,7 +335,7 @@ app.post("/api/export", async (req, res) => {
       return res.status(400).json({ error: "No content provided to export." });
     }
 
-    const { buffer, mimeType, ext } = await generateDocumentBuffer({ format, title, content, images });
+    const { buffer, mimeType, ext } = await generateDocumentBuffer({ format, title, content, images, theme });
     const safeSlug =
       title
         .toLowerCase()

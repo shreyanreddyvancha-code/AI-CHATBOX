@@ -7,7 +7,11 @@
 
   const STORAGE_KEY = "novachat_conversations_v1";
   const MODEL_STORAGE_KEY = "novachat_model_v1";
+  const PERSONA_STORAGE_KEY = "novachat_persona_v1";
+  const THEME_STORAGE_KEY = "novachat_slide_theme_v1";
+  const WEB_SEARCH_KEY = "novachat_websearch_v1";
   const MAX_IMAGE_BYTES = 2.5 * 1024 * 1024; // Keep well under Vercel's 4.5 MB body limit
+  const MAX_DOC_BYTES = 2.5 * 1024 * 1024;
   const MAX_TEXT_BYTES = 100 * 1024;
   const MAX_ATTACHMENTS = 3;
 
@@ -25,8 +29,12 @@
   const statusTitle = document.getElementById("statusTitle");
   const statusSubtitle = document.getElementById("statusSubtitle");
   const modelSelect = document.getElementById("modelSelect");
+  const personaSelect = document.getElementById("personaSelect");
+  const slideThemeSelect = document.getElementById("slideThemeSelect");
+  const webSearchBtn = document.getElementById("webSearchBtn");
   const exportMenuBtn = document.getElementById("exportMenuBtn");
   const exportDropdown = document.getElementById("exportDropdown");
+  const backupInput = document.getElementById("backupInput");
 
   const chatContainer = document.getElementById("chatContainer");
   const welcomeScreen = document.getElementById("welcomeScreen");
@@ -36,6 +44,7 @@
   const messageInput = document.getElementById("messageInput");
   const attachBtn = document.getElementById("attachBtn");
   const fileInput = document.getElementById("fileInput");
+  const voiceBtn = document.getElementById("voiceBtn");
   const attachmentPreview = document.getElementById("attachmentPreview");
   const sendBtn = document.getElementById("sendBtn");
   const sendIcon = document.getElementById("sendIcon");
@@ -44,19 +53,26 @@
   // Application State
   let conversations = loadConversations();
   let activeChatId = conversations.length > 0 ? conversations[0].id : null;
-  let selectedModel = loadSelectedModel();
+  let selectedModel = loadPreference(MODEL_STORAGE_KEY, "gemini-flash-lite-latest");
+  let selectedPersona = loadPreference(PERSONA_STORAGE_KEY, "general");
+  let selectedSlideTheme = loadPreference(THEME_STORAGE_KEY, "dark");
+  let webSearchEnabled = loadPreference(WEB_SEARCH_KEY, "false") === "true";
   let pendingAttachments = [];
   let isGenerating = false;
   let activeAbortController = null;
+  let speechRecognition = null;
+  let isRecordingVoice = false;
+  let activeSpeakBtn = null;
 
   // ========================================================================
   // Initialization
   // ========================================================================
 
   function init() {
-    if (modelSelect) {
-      modelSelect.value = selectedModel;
-    }
+    if (modelSelect) modelSelect.value = selectedModel;
+    if (personaSelect) personaSelect.value = selectedPersona;
+    if (slideThemeSelect) slideThemeSelect.value = selectedSlideTheme;
+    syncWebSearchButton();
     if (!activeChatId) {
       createNewChat({ switchImmediately: true, persistEmpty: false });
     }
@@ -67,21 +83,31 @@
     checkBackendHealth();
   }
 
-  function loadSelectedModel() {
+  function loadPreference(key, fallback) {
     try {
-      return localStorage.getItem(MODEL_STORAGE_KEY) || "gemini-flash-lite-latest";
+      return localStorage.getItem(key) || fallback;
     } catch {
-      return "gemini-flash-lite-latest";
+      return fallback;
+    }
+  }
+
+  function savePreference(key, value) {
+    try {
+      localStorage.setItem(key, String(value));
+    } catch {
+      // Ignore storage errors
     }
   }
 
   function saveSelectedModel(model) {
     selectedModel = model;
-    try {
-      localStorage.setItem(MODEL_STORAGE_KEY, model);
-    } catch {
-      // Ignore storage errors
-    }
+    savePreference(MODEL_STORAGE_KEY, model);
+  }
+
+  function syncWebSearchButton() {
+    if (!webSearchBtn) return;
+    webSearchBtn.classList.toggle("active", webSearchEnabled);
+    webSearchBtn.setAttribute("aria-pressed", String(webSearchEnabled));
   }
 
   async function checkBackendHealth() {
@@ -123,7 +149,7 @@
     newChatBtn.addEventListener("click", () => startFreshChat());
     mobileNewChatBtn.addEventListener("click", () => startFreshChat());
 
-    // Model switcher
+    // Model, persona, slide theme, and web search controls
     modelSelect?.addEventListener("change", () => {
       saveSelectedModel(modelSelect.value);
       if (statusTitle?.textContent === "Gemini Connected" && statusSubtitle) {
@@ -131,10 +157,28 @@
       }
     });
 
-    // Export dropdown menu
+    personaSelect?.addEventListener("change", () => {
+      selectedPersona = personaSelect.value;
+      savePreference(PERSONA_STORAGE_KEY, selectedPersona);
+    });
+
+    slideThemeSelect?.addEventListener("change", () => {
+      selectedSlideTheme = slideThemeSelect.value;
+      savePreference(THEME_STORAGE_KEY, selectedSlideTheme);
+    });
+
+    webSearchBtn?.addEventListener("click", () => {
+      webSearchEnabled = !webSearchEnabled;
+      savePreference(WEB_SEARCH_KEY, webSearchEnabled);
+      syncWebSearchButton();
+    });
+
+    // Voice input button
+    voiceBtn?.addEventListener("click", toggleVoiceInput);
+
+    // Export & Backup dropdown menu
     exportMenuBtn?.addEventListener("click", (event) => {
       event.stopPropagation();
-      if (exportMenuBtn.disabled) return;
       const isHidden = exportDropdown?.classList.toggle("hidden");
       exportMenuBtn.setAttribute("aria-expanded", String(!isHidden));
     });
@@ -142,10 +186,25 @@
     exportDropdown?.querySelectorAll(".export-option").forEach((opt) => {
       opt.addEventListener("click", () => {
         const format = opt.getAttribute("data-format");
+        const action = opt.getAttribute("data-action");
         exportDropdown.classList.add("hidden");
         exportMenuBtn?.setAttribute("aria-expanded", "false");
-        if (format) exportActiveChat(format);
+        if (format) {
+          exportActiveChat(format);
+        } else if (action === "backup") {
+          exportBackupJson();
+        } else if (action === "restore") {
+          backupInput?.click();
+        }
       });
+    });
+
+    backupInput?.addEventListener("change", (event) => {
+      const file = event.target.files?.[0];
+      if (file) {
+        importBackupJson(file);
+        backupInput.value = "";
+      }
     });
 
     document.addEventListener("click", (event) => {
@@ -470,6 +529,7 @@
       const row = createMessageRow(msg.role, msg.content, {
         attachments: msg.attachments,
         images: rowImages,
+        sources: msg.sources || [],
         msgIndex: index,
         preferredFormat:
           msg.preferredFormat ||
@@ -482,9 +542,18 @@
   }
 
   function updateExportButton() {
-    if (!exportMenuBtn) return;
     const chat = getActiveChat();
-    exportMenuBtn.disabled = !chat || chat.messages.length === 0;
+    const hasMessages = Boolean(chat && chat.messages.length > 0);
+    if (exportMenuBtn) {
+      exportMenuBtn.disabled = false;
+    }
+    exportDropdown?.querySelectorAll(".export-option[data-format]").forEach((opt) => {
+      opt.disabled = !hasMessages;
+    });
+    const backupOpt = exportDropdown?.querySelector('.export-option[data-action="backup"]');
+    if (backupOpt) {
+      backupOpt.disabled = !conversations.some((c) => c.messages.length > 0);
+    }
   }
 
   function getLastAiPreferredFormat(chat, beforeIndex = Infinity) {
@@ -731,7 +800,13 @@
       const response = await fetch("/api/export", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ format, title, content, images: exportImages }),
+        body: JSON.stringify({
+          format,
+          title,
+          content,
+          images: exportImages,
+          theme: selectedSlideTheme,
+        }),
       });
 
       if (!response.ok) {
@@ -758,10 +833,45 @@
     }
   }
 
+  function renderGroundingSources(row, sources = []) {
+    const bubble = row.querySelector(".message-bubble");
+    if (!bubble) return;
+    bubble.querySelector(".grounding-sources")?.remove();
+    if (!Array.isArray(sources) || sources.length === 0) return;
+
+    const wrap = document.createElement("div");
+    wrap.className = "grounding-sources";
+    const label = document.createElement("span");
+    label.className = "grounding-label";
+    label.textContent = "Sources:";
+    wrap.appendChild(label);
+
+    for (const src of sources) {
+      if (!src || !src.uri) continue;
+      const a = document.createElement("a");
+      a.className = "grounding-source-pill";
+      a.href = src.uri;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = src.title || src.uri;
+      a.title = src.uri;
+      wrap.appendChild(a);
+    }
+
+    bubble.appendChild(wrap);
+  }
+
   function createMessageRow(
     role,
     content,
-    { isTypingPlaceholder = false, attachments = [], images = [], msgIndex = null, preferredFormat = null } = {}
+    {
+      isTypingPlaceholder = false,
+      attachments = [],
+      images = [],
+      sources = [],
+      msgIndex = null,
+      preferredFormat = null,
+    } = {}
   ) {
     const row = document.createElement("div");
     row.className = `message-row ${role}`;
@@ -773,6 +883,11 @@
       row.innerHTML = `
         <div class="message-bubble-wrap">
           <div class="message-bubble"></div>
+          <div class="user-msg-actions">
+            <button class="msg-action-btn edit-msg-btn" type="button" title="Edit and re-send">
+              <span>Edit</span>
+            </button>
+          </div>
         </div>
       `;
       const bubble = row.querySelector(".message-bubble");
@@ -800,6 +915,10 @@
         textNode.textContent = content;
         bubble.appendChild(textNode);
       }
+      row.querySelector(".edit-msg-btn")?.addEventListener("click", () => {
+        const idx = Number(row.dataset.msgIndex);
+        if (!Number.isNaN(idx)) editUserMessage(idx);
+      });
       return row;
     }
 
@@ -821,6 +940,12 @@
               <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
             </svg>
             <span>Copy</span>
+          </button>
+          <button class="msg-action-btn speak-msg-btn" type="button" title="Read response aloud">
+            <span>Listen</span>
+          </button>
+          <button class="msg-action-btn regen-msg-btn" type="button" title="Regenerate response">
+            <span>Regenerate</span>
           </button>
           <button class="msg-action-btn doc-export-btn ${preferredFormat === "docx" ? "primary-doc" : ""}" type="button" data-format="docx" title="Download as Word (.docx)">
             <span>${preferredFormat === "docx" ? "Download Word (.docx)" : "Word"}</span>
@@ -847,6 +972,9 @@
     } else {
       contentEl.innerHTML = formatAIContent(content, images);
       attachCodeCopyHandlers(contentEl);
+      if (sources.length > 0) {
+        renderGroundingSources(row, sources);
+      }
       if (preferredFormat) {
         renderDocFileCard(row, preferredFormat, getActiveChat()?.title, content);
       }
@@ -856,6 +984,17 @@
     copyBtn.addEventListener("click", () => {
       const textToCopy = row.dataset.rawText || content;
       copyTextToClipboard(textToCopy, copyBtn);
+    });
+
+    const speakBtn = row.querySelector(".speak-msg-btn");
+    speakBtn?.addEventListener("click", () => {
+      toggleSpeakMessage(speakBtn, row.dataset.rawText || content);
+    });
+
+    const regenBtn = row.querySelector(".regen-msg-btn");
+    regenBtn?.addEventListener("click", () => {
+      const idx = Number(row.dataset.msgIndex);
+      if (!Number.isNaN(idx)) regenerateAiMessage(idx);
     });
 
     row.querySelectorAll(".doc-export-btn").forEach((btn) => {
@@ -885,6 +1024,12 @@
         break;
       }
 
+      const lowerName = (file.name || "").toLowerCase();
+      const isPdf = file.type === "application/pdf" || lowerName.endsWith(".pdf");
+      const isDocx =
+        lowerName.endsWith(".docx") ||
+        file.type === "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
       if (file.type.startsWith("image/")) {
         const normalized = await normalizeImageAttachment(file);
         if (!normalized) {
@@ -892,6 +1037,43 @@
           continue;
         }
         pendingAttachments.push(normalized);
+      } else if (isPdf) {
+        if (file.size > MAX_DOC_BYTES) {
+          alert(`"${file.name}" is too large. Please keep PDF files under 2.5 MB.`);
+          continue;
+        }
+        const base64 = await readFileAsBase64(file);
+        pendingAttachments.push({
+          kind: "pdf",
+          name: file.name || "document.pdf",
+          mimeType: "application/pdf",
+          data: base64,
+        });
+      } else if (isDocx) {
+        if (file.size > MAX_DOC_BYTES) {
+          alert(`"${file.name}" is too large. Please keep Word (.docx) files under 2.5 MB.`);
+          continue;
+        }
+        try {
+          const base64 = await readFileAsBase64(file);
+          const parseRes = await fetch("/api/parse-file", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name: file.name, data: base64 }),
+          });
+          const parsed = await parseRes.json();
+          if (!parseRes.ok) {
+            throw new Error(parsed.error || "Could not read Word file.");
+          }
+          pendingAttachments.push({
+            kind: "text",
+            name: file.name,
+            mimeType: "text/plain",
+            text: parsed.text,
+          });
+        } catch (err) {
+          alert(err?.message || `Could not extract text from "${file.name}".`);
+        }
       } else {
         if (file.size > MAX_TEXT_BYTES) {
           alert(`"${file.name}" is too large. Please keep text/code files under 100 KB.`);
@@ -1098,7 +1280,8 @@
     messagesList.classList.remove("hidden");
 
     // Append user bubble
-    messagesList.appendChild(createMessageRow("user", text, { attachments }));
+    const userMsgIdx = chat.messages.length - 1;
+    messagesList.appendChild(createMessageRow("user", text, { attachments, msgIndex: userMsgIdx }));
     renderHistorySidebar();
     scrollToBottom(true);
 
@@ -1125,6 +1308,7 @@
     const contentEl = aiRow.querySelector(".message-content");
     const actionsEl = aiRow.querySelector(".message-actions");
     let accumulated = "";
+    let sources = [];
 
     try {
       const response = await fetch("/api/chat", {
@@ -1132,6 +1316,8 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           model: selectedModel,
+          persona: selectedPersona,
+          webSearch: webSearchEnabled,
           messages: chat.messages,
         }),
         signal: activeAbortController.signal,
@@ -1180,6 +1366,10 @@
               throw new Error(payload.error);
             }
 
+            if (Array.isArray(payload.sources)) {
+              sources = payload.sources;
+            }
+
             if (payload.text) {
               accumulated += payload.text;
               scheduleRender();
@@ -1193,7 +1383,7 @@
         rafId = null;
       }
 
-      finalizeAIStream(chat, aiRow, contentEl, actionsEl, accumulated, preferredFormat);
+      finalizeAIStream(chat, aiRow, contentEl, actionsEl, accumulated, preferredFormat, sources);
     } catch (err) {
       if (err.name === "AbortError") {
         finalizeStoppedStream(chat, aiRow, contentEl, actionsEl, accumulated, preferredFormat);
@@ -1212,7 +1402,15 @@
     }
   }
 
-  function finalizeAIStream(chat, aiRow, contentEl, actionsEl, finalText, preferredFormat = null) {
+  function finalizeAIStream(
+    chat,
+    aiRow,
+    contentEl,
+    actionsEl,
+    finalText,
+    preferredFormat = null,
+    sources = []
+  ) {
     setGeneratingState(false);
     activeAbortController = null;
 
@@ -1227,12 +1425,16 @@
       role: "ai",
       content: finalText,
       ...(preferredFormat ? { preferredFormat } : {}),
+      ...(sources.length > 0 ? { sources } : {}),
     });
     const rowImages = collectImagesForAiMessage(chat, msgIndex);
     aiRow.dataset.msgIndex = String(msgIndex);
 
     contentEl.innerHTML = formatAIContent(finalText, rowImages);
     attachCodeCopyHandlers(contentEl);
+    if (sources.length > 0) {
+      renderGroundingSources(aiRow, sources);
+    }
     aiRow.dataset.rawText = finalText;
     actionsEl.classList.remove("hidden");
 
@@ -1368,6 +1570,7 @@
     let paragraphLines = [];
     let listType = null;
     let listItems = [];
+    let tableLines = [];
 
     const flushParagraph = () => {
       if (paragraphLines.length === 0) return;
@@ -1384,14 +1587,65 @@
       listItems = [];
     };
 
+    const flushTable = () => {
+      if (tableLines.length === 0) return;
+      const raw = tableLines.slice();
+      tableLines = [];
+
+      const isSep = (l) => /^\|?(\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(l.trim());
+      const parseRow = (l) => {
+        let s = l.trim();
+        if (s.startsWith("|")) s = s.slice(1);
+        if (s.endsWith("|")) s = s.slice(0, -1);
+        return s.split("|").map((c) => c.trim());
+      };
+
+      const sepIdx = raw.findIndex(isSep);
+      const parsed = raw.filter((l) => !isSep(l)).map(parseRow);
+      if (parsed.length === 0) return;
+
+      const cols = Math.max(...parsed.map((r) => r.length), 1);
+      const pad = (r) => Array.from({ length: cols }, (_, i) => r[i] || "");
+      const headers = sepIdx > 0 ? pad(parsed[0]) : [];
+      const bodyRows = parsed.slice(sepIdx > 0 ? 1 : 0).map(pad);
+
+      let html = '<div class="ai-table-wrap"><table class="ai-table">';
+      if (headers.length > 0) {
+        html +=
+          "<thead><tr>" +
+          headers.map((h) => `<th>${formatInline(h)}</th>`).join("") +
+          "</tr></thead>";
+      }
+      if (bodyRows.length > 0) {
+        html +=
+          "<tbody>" +
+          bodyRows
+            .map((r) => `<tr>${r.map((c) => `<td>${formatInline(c)}</td>`).join("")}</tr>`)
+            .join("") +
+          "</tbody>";
+      }
+      html += "</table></div>";
+      htmlParts.push(html);
+    };
+
     for (const rawLine of lines) {
       const trimmed = rawLine.trim();
 
       if (!trimmed) {
         flushParagraph();
         flushList();
+        flushTable();
         continue;
       }
+
+      if (trimmed.startsWith("|") && trimmed.includes("|", 1)) {
+        flushParagraph();
+        flushList();
+        tableLines.push(trimmed);
+        continue;
+      }
+
+      flushTable();
 
       const codeMatch = trimmed.match(/^__CODE_BLOCK_(\d+)__$/);
       if (codeMatch) {
@@ -1449,8 +1703,187 @@
 
     flushParagraph();
     flushList();
+    flushTable();
 
     return htmlParts.join("");
+  }
+
+  function editUserMessage(msgIndex) {
+    if (isGenerating) return;
+    const chat = getActiveChat();
+    if (!chat || !chat.messages[msgIndex] || chat.messages[msgIndex].role !== "user") return;
+    const target = chat.messages[msgIndex];
+    messageInput.value = target.content || "";
+    if (Array.isArray(target.attachments)) {
+      pendingAttachments = target.attachments.filter(
+        (a) => a && (a.data || a.text)
+      );
+      renderAttachmentPreview();
+    }
+    chat.messages = chat.messages.slice(0, msgIndex);
+    chat.updatedAt = Date.now();
+    saveConversations();
+    renderActiveChat();
+    autoResizeTextarea();
+    updateComposerState();
+    messageInput.focus();
+  }
+
+  function regenerateAiMessage(msgIndex) {
+    if (isGenerating) return;
+    const chat = getActiveChat();
+    if (!chat || !chat.messages[msgIndex] || chat.messages[msgIndex].role !== "ai") return;
+    const prevUser = msgIndex > 0 ? chat.messages[msgIndex - 1] : null;
+    const prevFormat = getLastAiPreferredFormat(chat, msgIndex - 1);
+    const hasImg = Boolean(prevUser?.attachments?.some((a) => a.kind === "image"));
+    const preferredFormat =
+      chat.messages[msgIndex].preferredFormat ||
+      detectRequestedDocFormat(prevUser?.content, prevFormat, hasImg);
+
+    chat.messages = chat.messages.slice(0, msgIndex);
+    chat.updatedAt = Date.now();
+    saveConversations();
+    renderActiveChat();
+    streamGeminiResponse(chat, preferredFormat);
+  }
+
+  function toggleVoiceInput() {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      alert("Voice input requires a browser with Web Speech API support (Chrome, Edge, or Safari).");
+      return;
+    }
+
+    if (isRecordingVoice && speechRecognition) {
+      speechRecognition.stop();
+      return;
+    }
+
+    speechRecognition = new SpeechRec();
+    speechRecognition.lang = "en-US";
+    speechRecognition.interimResults = false;
+    speechRecognition.continuous = false;
+
+    const baseText = messageInput.value ? messageInput.value + " " : "";
+    speechRecognition.onstart = () => {
+      isRecordingVoice = true;
+      voiceBtn?.classList.add("recording");
+    };
+    speechRecognition.onresult = (event) => {
+      const transcript = Array.from(event.results || [])
+        .map((r) => r[0]?.transcript || "")
+        .join(" ")
+        .trim();
+      if (transcript) {
+        messageInput.value = baseText + transcript;
+        autoResizeTextarea();
+        updateComposerState();
+      }
+    };
+    speechRecognition.onerror = () => {
+      isRecordingVoice = false;
+      voiceBtn?.classList.remove("recording");
+    };
+    speechRecognition.onend = () => {
+      isRecordingVoice = false;
+      voiceBtn?.classList.remove("recording");
+      messageInput.focus();
+    };
+    speechRecognition.start();
+  }
+
+  function toggleSpeakMessage(buttonEl, rawText) {
+    if (!("speechSynthesis" in window)) {
+      alert("Read aloud is not supported in this browser.");
+      return;
+    }
+
+    const label = buttonEl.querySelector("span") || buttonEl;
+    const wasSame = activeSpeakBtn === buttonEl && window.speechSynthesis.speaking;
+    window.speechSynthesis.cancel();
+    if (activeSpeakBtn) {
+      activeSpeakBtn.classList.remove("speaking");
+      const prevLbl = activeSpeakBtn.querySelector("span") || activeSpeakBtn;
+      prevLbl.textContent = "Listen";
+      activeSpeakBtn = null;
+    }
+    if (wasSame) return;
+
+    const plainText = String(rawText || "")
+      .replace(/```[\s\S]*?```/g, " code block ")
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+      .replace(/[#*`|>]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!plainText) return;
+
+    const utter = new SpeechSynthesisUtterance(plainText);
+    activeSpeakBtn = buttonEl;
+    buttonEl.classList.add("speaking");
+    label.textContent = "Stop";
+
+    const reset = () => {
+      buttonEl.classList.remove("speaking");
+      label.textContent = "Listen";
+      if (activeSpeakBtn === buttonEl) activeSpeakBtn = null;
+    };
+    utter.onend = reset;
+    utter.onerror = reset;
+    window.speechSynthesis.speak(utter);
+  }
+
+  function exportBackupJson() {
+    const nonEmpty = conversations.filter((c) => c.messages.length > 0);
+    const payload = {
+      app: "NovaChat",
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      conversations: nonEmpty,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: "application/json;charset=utf-8",
+    });
+    const dateTag = new Date().toISOString().slice(0, 10);
+    triggerBlobDownload(blob, `novachat-backup-${dateTag}.json`);
+  }
+
+  async function importBackupJson(file) {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const list = Array.isArray(parsed) ? parsed : parsed?.conversations;
+      if (!Array.isArray(list)) {
+        throw new Error("Invalid backup format.");
+      }
+
+      const existingIds = new Set(conversations.map((c) => c.id));
+      let added = 0;
+      for (const chat of list) {
+        if (!chat || typeof chat !== "object" || !Array.isArray(chat.messages)) continue;
+        const id = chat.id && !existingIds.has(chat.id)
+          ? chat.id
+          : "chat_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7);
+        existingIds.add(id);
+        conversations.push({
+          id,
+          title: chat.title || "Imported Chat",
+          updatedAt: Number(chat.updatedAt) || Date.now(),
+          messages: chat.messages,
+        });
+        added += 1;
+      }
+
+      conversations.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      if (added > 0 && conversations[0]) {
+        activeChatId = conversations[0].id;
+      }
+      saveConversations();
+      renderHistorySidebar();
+      renderActiveChat();
+      alert(`Restored ${added} conversation${added === 1 ? "" : "s"}.`);
+    } catch (err) {
+      alert(err?.message || "Could not read backup JSON file.");
+    }
   }
 
   function attachCodeCopyHandlers(container) {
