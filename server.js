@@ -1,10 +1,11 @@
 import "dotenv/config";
+import crypto from "node:crypto";
 import dns from "node:dns";
+import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
-import { clerkMiddleware, clerkClient, getAuth } from "@clerk/express";
 import { GoogleGenAI } from "@google/genai";
 import { extractTextFromDocx, generateDocumentBuffer } from "./documentGenerator.js";
 
@@ -67,35 +68,196 @@ function formatErrorMessage(err) {
   return base;
 }
 
-function getClerkKeys() {
-  const publishableKey = (
-    process.env.CLERK_PUBLISHABLE_KEY ||
-    process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY ||
-    ""
+const SESSION_COOKIE = "novachat_session";
+const OAUTH_STATE_COOKIE = "novachat_oauth_state";
+const VAULT_COOKIE = "novachat_vault";
+const USERS_STORE_PATH = process.env.VERCEL
+  ? "/tmp/novachat-users.json"
+  : path.join(__dirname, ".novachat-users.json");
+
+function getSessionSecret() {
+  const seed = (
+    process.env.AUTH_SESSION_SECRET ||
+    process.env.GOOGLE_CLIENT_SECRET ||
+    process.env.GITHUB_CLIENT_SECRET ||
+    process.env.GEMINI_API_KEY ||
+    "novachat-local-session-seed"
   ).trim();
-  const secretKey = (process.env.CLERK_SECRET_KEY || "").trim();
+  return crypto.createHash("sha256").update(`novachat-auth-v1:${seed}`).digest();
+}
+
+function signToken(payload) {
+  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const sig = crypto.createHmac("sha256", getSessionSecret()).update(encoded).digest("base64url");
+  return `${encoded}.${sig}`;
+}
+
+function verifyToken(token) {
+  if (typeof token !== "string" || !token.includes(".")) return null;
+  const dotIdx = token.lastIndexOf(".");
+  const encoded = token.slice(0, dotIdx);
+  const sig = token.slice(dotIdx + 1);
+  if (!encoded || !sig) return null;
+
+  const expected = crypto.createHmac("sha256", getSessionSecret()).update(encoded).digest("base64url");
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+    if (parsed?.exp && Date.now() > parsed.exp) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function parseCookies(req) {
+  const header = req.headers?.cookie;
+  const out = {};
+  if (!header) return out;
+  for (const part of header.split(";")) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function isSecureRequest(req) {
+  const proto = String(req.headers["x-forwarded-proto"] || req.protocol || "")
+    .split(",")[0]
+    .trim()
+    .toLowerCase();
+  return Boolean(req.secure || proto === "https");
+}
+
+function getBaseUrl(req) {
+  const explicit = (process.env.APP_BASE_URL || "").trim().replace(/\/+$/, "");
+  if (explicit) return explicit;
+  const proto = String(req.headers["x-forwarded-proto"] || req.protocol || "http")
+    .split(",")[0]
+    .trim();
+  const host = String(req.headers["x-forwarded-host"] || req.get("host") || `localhost:${PORT}`)
+    .split(",")[0]
+    .trim();
+  return `${proto}://${host}`;
+}
+
+function getOAuthConfig(req) {
+  const baseUrl = getBaseUrl(req);
+  const googleClientId = (process.env.GOOGLE_CLIENT_ID || "").trim();
+  const googleClientSecret = (process.env.GOOGLE_CLIENT_SECRET || "").trim();
+  const githubClientId = (process.env.GITHUB_CLIENT_ID || "").trim();
+  const githubClientSecret = (process.env.GITHUB_CLIENT_SECRET || "").trim();
+
   return {
-    publishableKey,
-    secretKey,
-    configured: Boolean(publishableKey && secretKey),
+    google: {
+      enabled: Boolean(googleClientId && googleClientSecret),
+      clientId: googleClientId,
+      clientSecret: googleClientSecret,
+      redirectUri: `${baseUrl}/api/auth/google/callback`,
+    },
+    github: {
+      enabled: Boolean(githubClientId && githubClientSecret),
+      clientId: githubClientId,
+      clientSecret: githubClientSecret,
+      redirectUri: `${baseUrl}/api/auth/github/callback`,
+    },
   };
+}
+
+function setSignedSession(res, req, user) {
+  const cleanUser = {
+    id: String(user.id || ""),
+    fullName: String(user.fullName || user.email || "NovaChat User"),
+    email: String(user.email || ""),
+    provider: String(user.provider || "email"),
+    imageUrl: String(user.imageUrl || ""),
+  };
+  const token = signToken({
+    user: cleanUser,
+    exp: Date.now() + 14 * 24 * 60 * 60 * 1000,
+  });
+  res.cookie(SESSION_COOKIE, token, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: isSecureRequest(req),
+    path: "/",
+    maxAge: 14 * 24 * 60 * 60 * 1000,
+  });
+  return cleanUser;
+}
+
+function getSessionUser(req) {
+  const cookies = parseCookies(req);
+  const verified = verifyToken(cookies[SESSION_COOKIE]);
+  return verified?.user || null;
+}
+
+function hashPassword(password, salt = crypto.randomBytes(16).toString("hex")) {
+  const hash = crypto.scryptSync(String(password), salt, 64).toString("hex");
+  return { salt, hash };
+}
+
+function verifyPassword(password, salt, expectedHash) {
+  if (!salt || !expectedHash) return false;
+  const actual = crypto.scryptSync(String(password), String(salt), 64);
+  const expected = Buffer.from(String(expectedHash), "hex");
+  return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+}
+
+function readLocalUsers() {
+  try {
+    if (!fs.existsSync(USERS_STORE_PATH)) return {};
+    const parsed = JSON.parse(fs.readFileSync(USERS_STORE_PATH, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalUsers(users) {
+  try {
+    fs.writeFileSync(USERS_STORE_PATH, JSON.stringify(users, null, 2), "utf8");
+  } catch {
+    // Non-fatal in read-only serverless environments
+  }
+}
+
+function getVaultUsers(req) {
+  const cookies = parseCookies(req);
+  const verified = verifyToken(cookies[VAULT_COOKIE]);
+  return verified?.accounts && typeof verified.accounts === "object" ? verified.accounts : {};
+}
+
+function saveVaultUser(res, req, existingVault, record) {
+  const updated = { ...existingVault, [record.email]: record };
+  const keys = Object.keys(updated);
+  if (keys.length > 5) {
+    delete updated[keys[0]];
+  }
+  const token = signToken({ accounts: updated, exp: Date.now() + 90 * 24 * 60 * 60 * 1000 });
+  res.cookie(VAULT_COOKIE, token, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: isSecureRequest(req),
+    path: "/",
+    maxAge: 90 * 24 * 60 * 60 * 1000,
+  });
 }
 
 const app = express();
 app.use(express.json({ limit: "4.4mb" }));
-
-const initialClerkKeys = getClerkKeys();
-if (initialClerkKeys.configured) {
-  if (!process.env.CLERK_PUBLISHABLE_KEY) {
-    process.env.CLERK_PUBLISHABLE_KEY = initialClerkKeys.publishableKey;
-  }
-  app.use(
-    clerkMiddleware({
-      publishableKey: initialClerkKeys.publishableKey,
-      secretKey: initialClerkKeys.secretKey,
-    })
-  );
-}
 
 // Expose only the frontend assets (never .env, server.js, or package.json)
 app.get("/", (_req, res) => {
@@ -111,70 +273,315 @@ app.get("/script.js", (_req, res) => {
   res.sendFile(path.join(__dirname, "script.js"));
 });
 
-app.get("/api/health", (_req, res) => {
-  const { configured: clerkConfigured } = getClerkKeys();
+app.get("/api/health", (req, res) => {
+  const oauth = getOAuthConfig(req);
   res.json({
     ok: true,
     configured: Boolean(getApiKey()),
-    clerkConfigured,
+    authProviders: {
+      google: oauth.google.enabled,
+      github: oauth.github.enabled,
+      email: true,
+    },
     model: GEMINI_MODEL,
     models: ALLOWED_MODELS,
   });
 });
 
-app.get("/api/auth/config", (_req, res) => {
-  const { publishableKey, configured } = getClerkKeys();
+app.get("/api/auth/config", (req, res) => {
+  const oauth = getOAuthConfig(req);
+  const user = getSessionUser(req);
   res.json({
-    clerkConfigured: configured,
-    publishableKey: configured ? publishableKey : "",
+    providers: {
+      google: oauth.google.enabled,
+      github: oauth.github.enabled,
+      email: true,
+    },
+    callbacks: {
+      google: oauth.google.redirectUri,
+      github: oauth.github.redirectUri,
+    },
+    authenticated: Boolean(user),
+    user,
   });
 });
 
-app.get("/api/auth/me", async (req, res) => {
-  const { configured } = getClerkKeys();
-  if (!configured) {
-    return res.json({
-      authenticated: false,
-      clerkConfigured: false,
-      user: null,
-    });
+app.get("/api/auth/me", (req, res) => {
+  const user = getSessionUser(req);
+  res.json({
+    authenticated: Boolean(user),
+    user,
+  });
+});
+
+app.post("/api/auth/register", (req, res) => {
+  const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+  const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ error: "Please enter a valid email address." });
+  }
+  if (password.length < 6) {
+    return res.status(400).json({ error: "Password must be at least 6 characters." });
+  }
+
+  const localUsers = readLocalUsers();
+  const vaultUsers = getVaultUsers(req);
+  if (localUsers[email] || vaultUsers[email]) {
+    return res.status(409).json({ error: "An account with this email already exists. Please sign in." });
+  }
+
+  const fullName = name.length >= 2 ? name.slice(0, 60) : email.split("@")[0];
+  const { salt, hash } = hashPassword(password);
+  const record = {
+    id: `email:${crypto.createHash("sha256").update(email).digest("hex").slice(0, 16)}`,
+    email,
+    fullName,
+    salt,
+    hash,
+    createdAt: Date.now(),
+  };
+
+  localUsers[email] = record;
+  writeLocalUsers(localUsers);
+  saveVaultUser(res, req, vaultUsers, record);
+
+  const user = setSignedSession(res, req, {
+    id: record.id,
+    fullName: record.fullName,
+    email: record.email,
+    provider: "email",
+    imageUrl: "",
+  });
+
+  return res.json({ ok: true, user });
+});
+
+app.post("/api/auth/login", (req, res) => {
+  const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+
+  if (!email || !password) {
+    return res.status(400).json({ error: "Please enter both email and password." });
+  }
+
+  const localUsers = readLocalUsers();
+  const vaultUsers = getVaultUsers(req);
+  const record = localUsers[email] || vaultUsers[email];
+
+  if (!record || !verifyPassword(password, record.salt, record.hash)) {
+    return res.status(401).json({ error: "Invalid email or password." });
+  }
+
+  const user = setSignedSession(res, req, {
+    id: record.id,
+    fullName: record.fullName,
+    email: record.email,
+    provider: "email",
+    imageUrl: "",
+  });
+
+  return res.json({ ok: true, user });
+});
+
+app.post("/api/auth/logout", (req, res) => {
+  res.clearCookie(SESSION_COOKIE, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: isSecureRequest(req),
+    path: "/",
+  });
+  return res.json({ ok: true });
+});
+
+app.get("/api/auth/google", (req, res) => {
+  const { google } = getOAuthConfig(req);
+  if (!google.enabled) {
+    return res.redirect("/?auth_error=google_not_configured");
+  }
+
+  const state = crypto.randomBytes(24).toString("hex");
+  const stateCookie = signToken({ state, provider: "google", exp: Date.now() + 10 * 60 * 1000 });
+  res.cookie(OAUTH_STATE_COOKIE, stateCookie, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: isSecureRequest(req),
+    path: "/",
+    maxAge: 10 * 60 * 1000,
+  });
+
+  const params = new URLSearchParams({
+    client_id: google.clientId,
+    redirect_uri: google.redirectUri,
+    response_type: "code",
+    scope: "openid email profile",
+    state,
+    prompt: "select_account",
+  });
+  return res.redirect(`https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`);
+});
+
+app.get("/api/auth/google/callback", async (req, res) => {
+  const cookies = parseCookies(req);
+  const stateToken = verifyToken(cookies[OAUTH_STATE_COOKIE]);
+  res.clearCookie(OAUTH_STATE_COOKIE, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: isSecureRequest(req),
+    path: "/",
+  });
+
+  const code = typeof req.query?.code === "string" ? req.query.code : "";
+  const state = typeof req.query?.state === "string" ? req.query.state : "";
+
+  if (req.query?.error) {
+    return res.redirect(`/?auth_error=${encodeURIComponent(String(req.query.error))}`);
+  }
+  if (!code || !stateToken || stateToken.provider !== "google" || stateToken.state !== state) {
+    return res.redirect("/?auth_error=google_state_mismatch");
   }
 
   try {
-    const auth = getAuth(req);
-    if (!auth || !auth.isAuthenticated || !auth.userId) {
-      return res.json({
-        authenticated: false,
-        clerkConfigured: true,
-        user: null,
-      });
+    const { google } = getOAuthConfig(req);
+    const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        code,
+        client_id: google.clientId,
+        client_secret: google.clientSecret,
+        redirect_uri: google.redirectUri,
+        grant_type: "authorization_code",
+      }),
+    });
+    const tokenData = await tokenRes.json();
+    if (!tokenRes.ok || !tokenData.access_token) {
+      throw new Error(tokenData.error_description || tokenData.error || "Google token exchange failed");
     }
 
-    const user = await clerkClient.users.getUser(auth.userId);
-    const primaryEmail =
-      user.emailAddresses?.find((e) => e.id === user.primaryEmailAddressId)?.emailAddress ||
-      user.emailAddresses?.[0]?.emailAddress ||
-      "";
+    const userRes = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
+      headers: { Authorization: `Bearer ${tokenData.access_token}` },
+    });
+    const profile = await userRes.json();
+    if (!userRes.ok || !profile?.sub) {
+      throw new Error("Could not load Google profile");
+    }
 
-    return res.json({
-      authenticated: true,
-      clerkConfigured: true,
-      user: {
-        id: user.id,
-        firstName: user.firstName || "",
-        lastName: user.lastName || "",
-        fullName: [user.firstName, user.lastName].filter(Boolean).join(" ").trim() || primaryEmail || "Signed-in User",
-        email: primaryEmail,
-        imageUrl: user.imageUrl || "",
-      },
+    setSignedSession(res, req, {
+      id: `google:${profile.sub}`,
+      fullName: profile.name || profile.email || "Google User",
+      email: profile.email || "",
+      provider: "google",
+      imageUrl: profile.picture || "",
     });
+    return res.redirect("/");
   } catch (err) {
-    console.warn("Clerk /api/auth/me lookup warning:", err?.message || err);
-    return res.json({
-      authenticated: false,
-      clerkConfigured: true,
-      user: null,
+    console.error("Google OAuth callback error:", err);
+    return res.redirect("/?auth_error=google_login_failed");
+  }
+});
+
+app.get("/api/auth/github", (req, res) => {
+  const { github } = getOAuthConfig(req);
+  if (!github.enabled) {
+    return res.redirect("/?auth_error=github_not_configured");
+  }
+
+  const state = crypto.randomBytes(24).toString("hex");
+  const stateCookie = signToken({ state, provider: "github", exp: Date.now() + 10 * 60 * 1000 });
+  res.cookie(OAUTH_STATE_COOKIE, stateCookie, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: isSecureRequest(req),
+    path: "/",
+    maxAge: 10 * 60 * 1000,
+  });
+
+  const params = new URLSearchParams({
+    client_id: github.clientId,
+    redirect_uri: github.redirectUri,
+    scope: "read:user user:email",
+    state,
+  });
+  return res.redirect(`https://github.com/login/oauth/authorize?${params.toString()}`);
+});
+
+app.get("/api/auth/github/callback", async (req, res) => {
+  const cookies = parseCookies(req);
+  const stateToken = verifyToken(cookies[OAUTH_STATE_COOKIE]);
+  res.clearCookie(OAUTH_STATE_COOKIE, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: isSecureRequest(req),
+    path: "/",
+  });
+
+  const code = typeof req.query?.code === "string" ? req.query.code : "";
+  const state = typeof req.query?.state === "string" ? req.query.state : "";
+
+  if (req.query?.error) {
+    return res.redirect(`/?auth_error=${encodeURIComponent(String(req.query.error))}`);
+  }
+  if (!code || !stateToken || stateToken.provider !== "github" || stateToken.state !== state) {
+    return res.redirect("/?auth_error=github_state_mismatch");
+  }
+
+  try {
+    const { github } = getOAuthConfig(req);
+    const tokenRes = await fetch("https://github.com/login/oauth/access_token", {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        client_id: github.clientId,
+        client_secret: github.clientSecret,
+        code,
+        redirect_uri: github.redirectUri,
+      }),
     });
+    const tokenData = await tokenRes.json();
+    if (!tokenRes.ok || !tokenData.access_token) {
+      throw new Error(tokenData.error_description || tokenData.error || "GitHub token exchange failed");
+    }
+
+    const ghHeaders = {
+      Authorization: `Bearer ${tokenData.access_token}`,
+      Accept: "application/vnd.github+json",
+      "User-Agent": "NovaChat-App",
+    };
+
+    const userRes = await fetch("https://api.github.com/user", { headers: ghHeaders });
+    const profile = await userRes.json();
+    if (!userRes.ok || !profile?.id) {
+      throw new Error("Could not load GitHub profile");
+    }
+
+    let email = profile.email || "";
+    if (!email) {
+      const emailRes = await fetch("https://api.github.com/user/emails", { headers: ghHeaders });
+      if (emailRes.ok) {
+        const emails = await emailRes.json();
+        const primary = Array.isArray(emails)
+          ? emails.find((e) => e.primary && e.verified) || emails.find((e) => e.verified) || emails[0]
+          : null;
+        email = primary?.email || "";
+      }
+    }
+
+    setSignedSession(res, req, {
+      id: `github:${profile.id}`,
+      fullName: profile.name || profile.login || "GitHub User",
+      email,
+      provider: "github",
+      imageUrl: profile.avatar_url || "",
+    });
+    return res.redirect("/");
+  } catch (err) {
+    console.error("GitHub OAuth callback error:", err);
+    return res.redirect("/?auth_error=github_login_failed");
   }
 });
 

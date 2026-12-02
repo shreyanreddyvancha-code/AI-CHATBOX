@@ -11,7 +11,6 @@
     "start": "node server.js"
   },
   "dependencies": {
-    "@clerk/express": "^2.1.100",
     "@google/genai": "^1.0.0",
     "docx": "^9.16.2",
     "dotenv": "^16.4.7",

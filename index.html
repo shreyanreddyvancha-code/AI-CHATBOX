@@ -66,7 +66,7 @@
         <div id="authSidebarCard" class="auth-sidebar-card">
           <div class="auth-sidebar-info">
             <span id="authSidebarName" class="auth-sidebar-name">Guest Session</span>
-            <span id="authSidebarSub" class="auth-sidebar-sub">Sign in with Google, Apple & more</span>
+            <span id="authSidebarSub" class="auth-sidebar-sub">Sign in with Google, GitHub or Email</span>
           </div>
           <button id="sidebarSignInBtn" class="glass-mini-btn" type="button">Sign In</button>
         </div>
@@ -184,14 +184,19 @@
           </button>
 
           <div id="authHeaderSlot" class="auth-header-slot">
-            <button id="openAuthModalBtn" class="top-action-btn glass-auth-trigger" type="button" title="Sign in with Google, Apple, or GitHub">
+            <button id="openAuthModalBtn" class="top-action-btn glass-auth-trigger" type="button" title="Sign in with Google, GitHub, or Email">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
                 <circle cx="12" cy="7" r="4" />
               </svg>
               <span>Sign In</span>
             </button>
-            <div id="clerkUserButtonMount" class="clerk-user-mount hidden"></div>
+            <div id="authHeaderUserPill" class="auth-user-pill hidden">
+              <img id="authHeaderAvatar" class="auth-avatar-img hidden" alt="" referrerpolicy="no-referrer" />
+              <span id="authHeaderInitials" class="auth-avatar-fallback" aria-hidden="true">U</span>
+              <span id="authHeaderName" class="auth-header-name">User</span>
+              <button id="headerSignOutBtn" class="auth-logout-chip" type="button" title="Sign out">Sign Out</button>
+            </div>
           </div>
         </div>
       </header>
@@ -332,7 +337,7 @@
     </main>
   </div>
 
-  <!-- Glassmorphism Sign-In Modal (Clerk Google / Apple / GitHub / Guest) -->
+  <!-- Glassmorphism Sign-In Modal (Direct Google / GitHub OAuth + Email + Guest) -->
   <div id="authModalBackdrop" class="auth-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
     <div class="auth-modal glass-panel">
       <button id="closeAuthModalBtn" class="icon-btn auth-modal-close" type="button" aria-label="Close sign in dialog">
@@ -350,37 +355,50 @@
         </div>
         <h2 id="authModalTitle" class="auth-modal-title">Sign in to NovaChat</h2>
         <p id="authModalSubtitle" class="auth-modal-subtitle">
-          Continue with Google, Apple, GitHub, Microsoft, or Email — or chat as a guest.
+          Continue with Google, GitHub, or Email — or chat as a guest.
         </p>
       </div>
 
-      <!-- Clerk Live Widget Target (auto-mounted when Clerk keys are configured) -->
-      <div id="clerkSignInMount" class="clerk-signin-mount hidden"></div>
+      <div class="auth-oauth-grid">
+        <button id="googleOAuthBtn" class="auth-provider-btn" type="button">
+          <span class="provider-dot google">G</span>
+          <span>Continue with Google</span>
+        </button>
+        <button id="githubOAuthBtn" class="auth-provider-btn" type="button">
+          <span class="provider-dot github">GH</span>
+          <span>Continue with GitHub</span>
+        </button>
+      </div>
 
-      <!-- Shown only when Clerk keys are not yet configured in .env / Vercel -->
-      <div id="authSetupGuide" class="auth-setup-guide hidden">
-        <div class="auth-provider-preview-grid">
-          <button class="auth-provider-btn" type="button" data-provider="Google">
-            <span class="provider-dot google">G</span>
-            <span>Continue with Google</span>
-          </button>
-          <button class="auth-provider-btn" type="button" data-provider="Apple">
-            <span class="provider-dot apple"></span>
-            <span>Continue with Apple</span>
-          </button>
-          <button class="auth-provider-btn" type="button" data-provider="GitHub">
-            <span class="provider-dot github">GH</span>
-            <span>Continue with GitHub</span>
-          </button>
-          <button class="auth-provider-btn" type="button" data-provider="Microsoft">
-            <span class="provider-dot ms">MS</span>
-            <span>Continue with Microsoft</span>
-          </button>
+      <p id="authOAuthHint" class="auth-config-hint hidden"></p>
+
+      <div class="auth-divider"><span>or use email</span></div>
+
+      <div class="auth-mode-tabs" role="tablist">
+        <button id="authTabLogin" class="auth-mode-tab active" type="button" role="tab" aria-selected="true">Sign In</button>
+        <button id="authTabRegister" class="auth-mode-tab" type="button" role="tab" aria-selected="false">Create Account</button>
+      </div>
+
+      <form id="authEmailForm" class="auth-email-form" novalidate>
+        <div id="authNameWrap" class="auth-field hidden">
+          <label for="authNameInput" class="auth-label">Full Name</label>
+          <input id="authNameInput" class="auth-input" type="text" placeholder="Your name" autocomplete="name" />
         </div>
-        <p id="authConfigHint" class="auth-config-hint">
-          Add <code>CLERK_PUBLISHABLE_KEY</code> and <code>CLERK_SECRET_KEY</code> to <code>.env</code> and Vercel Environment Variables (or install Clerk from Vercel Marketplace) to activate live Google, Apple, and GitHub sign-in.
-        </p>
-      </div>
+        <div class="auth-field">
+          <label for="authEmailInput" class="auth-label">Email</label>
+          <input id="authEmailInput" class="auth-input" type="email" placeholder="you@example.com" autocomplete="email" required />
+        </div>
+        <div class="auth-field">
+          <label for="authPasswordInput" class="auth-label">Password</label>
+          <input id="authPasswordInput" class="auth-input" type="password" placeholder="At least 6 characters" autocomplete="current-password" required />
+        </div>
+
+        <p id="authFormError" class="auth-form-error hidden" role="alert"></p>
+
+        <button id="authSubmitBtn" class="auth-submit-btn" type="submit">
+          Sign In with Email
+        </button>
+      </form>
 
       <div class="auth-modal-footer">
         <button id="continueGuestBtn" class="guest-continue-btn" type="button">

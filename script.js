@@ -55,12 +55,25 @@
   const authSidebarSub = document.getElementById("authSidebarSub");
   const sidebarSignInBtn = document.getElementById("sidebarSignInBtn");
   const openAuthModalBtn = document.getElementById("openAuthModalBtn");
-  const clerkUserButtonMount = document.getElementById("clerkUserButtonMount");
+  const authHeaderUserPill = document.getElementById("authHeaderUserPill");
+  const authHeaderAvatar = document.getElementById("authHeaderAvatar");
+  const authHeaderInitials = document.getElementById("authHeaderInitials");
+  const authHeaderName = document.getElementById("authHeaderName");
+  const headerSignOutBtn = document.getElementById("headerSignOutBtn");
   const authModalBackdrop = document.getElementById("authModalBackdrop");
   const closeAuthModalBtn = document.getElementById("closeAuthModalBtn");
-  const clerkSignInMount = document.getElementById("clerkSignInMount");
-  const authSetupGuide = document.getElementById("authSetupGuide");
-  const authConfigHint = document.getElementById("authConfigHint");
+  const googleOAuthBtn = document.getElementById("googleOAuthBtn");
+  const githubOAuthBtn = document.getElementById("githubOAuthBtn");
+  const authOAuthHint = document.getElementById("authOAuthHint");
+  const authTabLogin = document.getElementById("authTabLogin");
+  const authTabRegister = document.getElementById("authTabRegister");
+  const authEmailForm = document.getElementById("authEmailForm");
+  const authNameWrap = document.getElementById("authNameWrap");
+  const authNameInput = document.getElementById("authNameInput");
+  const authEmailInput = document.getElementById("authEmailInput");
+  const authPasswordInput = document.getElementById("authPasswordInput");
+  const authFormError = document.getElementById("authFormError");
+  const authSubmitBtn = document.getElementById("authSubmitBtn");
   const continueGuestBtn = document.getElementById("continueGuestBtn");
 
   // Application State
@@ -76,10 +89,10 @@
   let speechRecognition = null;
   let isRecordingVoice = false;
   let activeSpeakBtn = null;
-  let clerkInstance = null;
-  let clerkConfigured = false;
-  let clerkUserMounted = false;
-  let clerkSignInMounted = false;
+  let currentUser = null;
+  let authProviders = { google: false, github: false, email: true };
+  let authCallbacks = { google: "", github: "" };
+  let authFormMode = "login";
 
   // ========================================================================
   // Initialization
@@ -327,15 +340,16 @@
       }
     });
 
-    // Authentication modal & guest mode
+    // Authentication modal, OAuth & email form
     openAuthModalBtn?.addEventListener("click", openAuthModal);
     sidebarSignInBtn?.addEventListener("click", () => {
-      if (clerkInstance?.user && typeof clerkInstance.openUserProfile === "function") {
-        clerkInstance.openUserProfile();
+      if (currentUser) {
+        signOutUser();
       } else {
         openAuthModal();
       }
     });
+    headerSignOutBtn?.addEventListener("click", signOutUser);
     closeAuthModalBtn?.addEventListener("click", closeAuthModal);
     authModalBackdrop?.addEventListener("click", (event) => {
       if (event.target === authModalBackdrop) {
@@ -351,112 +365,178 @@
       closeAuthModal();
     });
 
-    document.querySelectorAll(".auth-provider-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        if (!authConfigHint) return;
-        authConfigHint.classList.remove("pulse-hint");
-        void authConfigHint.offsetWidth;
-        authConfigHint.classList.add("pulse-hint");
-        const provider = btn.getAttribute("data-provider") || "Social";
-        authConfigHint.innerHTML = `To activate <strong>${provider}</strong> login, add <code>CLERK_PUBLISHABLE_KEY</code> and <code>CLERK_SECRET_KEY</code> to <code>.env</code> and Vercel Environment Variables, and enable ${provider} in your Clerk dashboard.`;
-      });
-    });
+    googleOAuthBtn?.addEventListener("click", () => handleOAuthClick("google"));
+    githubOAuthBtn?.addEventListener("click", () => handleOAuthClick("github"));
+
+    authTabLogin?.addEventListener("click", () => setAuthFormMode("login"));
+    authTabRegister?.addEventListener("click", () => setAuthFormMode("register"));
+    authEmailForm?.addEventListener("submit", handleEmailAuthSubmit);
   }
 
   // ========================================================================
-  // Authentication (Clerk Google / Apple / GitHub / Microsoft & Guest Mode)
+  // Authentication (Google OAuth, GitHub OAuth, Email/Password & Guest Mode)
   // ========================================================================
 
-  async function getAuthHeaders(extra = {}) {
-    const headers = { ...extra };
-    try {
-      const token = await clerkInstance?.session?.getToken();
-      if (token) {
-        headers.Authorization = `Bearer ${token}`;
-      }
-    } catch {
-      // Fall back to guest headers if token refresh fails
+  function setAuthFormMode(mode) {
+    authFormMode = mode === "register" ? "register" : "login";
+    const isRegister = authFormMode === "register";
+    authTabLogin?.classList.toggle("active", !isRegister);
+    authTabRegister?.classList.toggle("active", isRegister);
+    authTabLogin?.setAttribute("aria-selected", String(!isRegister));
+    authTabRegister?.setAttribute("aria-selected", String(isRegister));
+    authNameWrap?.classList.toggle("hidden", !isRegister);
+    if (authPasswordInput) {
+      authPasswordInput.setAttribute("autocomplete", isRegister ? "new-password" : "current-password");
     }
-    return headers;
+    if (authSubmitBtn) {
+      authSubmitBtn.textContent = isRegister ? "Create Account" : "Sign In with Email";
+    }
+    hideAuthError();
   }
 
-  function updateAuthUi() {
-    const user = clerkInstance?.user || null;
-    if (user) {
-      const primaryEmail =
-        user.primaryEmailAddress?.emailAddress ||
-        user.emailAddresses?.[0]?.emailAddress ||
-        "";
-      const displayName =
-        user.fullName ||
-        [user.firstName, user.lastName].filter(Boolean).join(" ").trim() ||
-        primaryEmail ||
-        "Signed-in User";
+  function showAuthError(message) {
+    if (!authFormError) return;
+    authFormError.textContent = message;
+    authFormError.classList.remove("hidden");
+  }
 
-      if (authSidebarName) authSidebarName.textContent = displayName;
-      if (authSidebarSub) authSidebarSub.textContent = primaryEmail || "Signed in via Clerk";
-      if (sidebarSignInBtn) sidebarSignInBtn.textContent = "Account";
+  function hideAuthError() {
+    if (!authFormError) return;
+    authFormError.textContent = "";
+    authFormError.classList.add("hidden");
+  }
 
-      openAuthModalBtn?.classList.add("hidden");
-      if (clerkUserButtonMount) {
-        clerkUserButtonMount.classList.remove("hidden");
-        if (!clerkUserMounted && typeof clerkInstance.mountUserButton === "function") {
-          clerkInstance.mountUserButton(clerkUserButtonMount);
-          clerkUserMounted = true;
-        }
+  function handleOAuthClick(provider) {
+    if (provider === "google") {
+      if (authProviders.google) {
+        window.location.href = "/api/auth/google";
+        return;
       }
-      closeAuthModal();
+      if (authOAuthHint) {
+        const cb = authCallbacks.google || `${window.location.origin}/api/auth/google/callback`;
+        authOAuthHint.innerHTML =
+          `<strong>Google OAuth setup:</strong> Create a Web OAuth Client ID in Google Cloud Console with callback <code>${escapeHtml(cb)}</code>, add <code>GOOGLE_CLIENT_ID</code> and <code>GOOGLE_CLIENT_SECRET</code> to <code>.env</code> / Vercel, and redeploy. Email login below already works!`;
+        authOAuthHint.classList.remove("hidden");
+      }
       return;
     }
 
-    if (clerkUserMounted && clerkUserButtonMount) {
-      try {
-        clerkInstance?.unmountUserButton?.(clerkUserButtonMount);
-      } catch {
-        // Ignore unmount errors
+    if (provider === "github") {
+      if (authProviders.github) {
+        window.location.href = "/api/auth/github";
+        return;
       }
-      clerkUserButtonMount.innerHTML = "";
-      clerkUserMounted = false;
+      if (authOAuthHint) {
+        const cb = authCallbacks.github || `${window.location.origin}/api/auth/github/callback`;
+        authOAuthHint.innerHTML =
+          `<strong>GitHub OAuth setup:</strong> Register an OAuth App in GitHub Developer Settings with callback <code>${escapeHtml(cb)}</code>, add <code>GITHUB_CLIENT_ID</code> and <code>GITHUB_CLIENT_SECRET</code> to <code>.env</code> / Vercel, and redeploy. Email login below already works!`;
+        authOAuthHint.classList.remove("hidden");
+      }
+    }
+  }
+
+  async function handleEmailAuthSubmit(event) {
+    event.preventDefault();
+    hideAuthError();
+
+    const name = authNameInput?.value.trim() || "";
+    const email = authEmailInput?.value.trim() || "";
+    const password = authPasswordInput?.value || "";
+
+    if (!email) {
+      showAuthError("Please enter your email address.");
+      return;
+    }
+    if (password.length < 6) {
+      showAuthError("Password must be at least 6 characters.");
+      return;
     }
 
-    clerkUserButtonMount?.classList.add("hidden");
+    const endpoint = authFormMode === "register" ? "/api/auth/register" : "/api/auth/login";
+    if (authSubmitBtn) {
+      authSubmitBtn.disabled = true;
+      authSubmitBtn.textContent = authFormMode === "register" ? "Creating..." : "Signing in...";
+    }
+
+    try {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, email, password }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "Authentication failed.");
+      }
+      currentUser = data.user || null;
+      if (authPasswordInput) authPasswordInput.value = "";
+      updateAuthUi();
+      closeAuthModal();
+    } catch (err) {
+      showAuthError(err?.message || "Could not sign in.");
+    } finally {
+      if (authSubmitBtn) {
+        authSubmitBtn.disabled = false;
+        authSubmitBtn.textContent =
+          authFormMode === "register" ? "Create Account" : "Sign In with Email";
+      }
+    }
+  }
+
+  async function signOutUser() {
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+    } catch {
+      // Ignore network error on logout
+    }
+    currentUser = null;
+    updateAuthUi();
+  }
+
+  function updateAuthUi() {
+    if (currentUser) {
+      const displayName = currentUser.fullName || currentUser.email || "Signed-in User";
+      const subLabel =
+        currentUser.email ||
+        (currentUser.provider === "google"
+          ? "Signed in with Google"
+          : currentUser.provider === "github"
+            ? "Signed in with GitHub"
+            : "Signed in");
+
+      if (authSidebarName) authSidebarName.textContent = displayName;
+      if (authSidebarSub) authSidebarSub.textContent = subLabel;
+      if (sidebarSignInBtn) sidebarSignInBtn.textContent = "Sign Out";
+
+      openAuthModalBtn?.classList.add("hidden");
+      authHeaderUserPill?.classList.remove("hidden");
+      if (authHeaderName) authHeaderName.textContent = displayName.split(" ")[0] || displayName;
+
+      if (currentUser.imageUrl && authHeaderAvatar && authHeaderInitials) {
+        authHeaderAvatar.src = currentUser.imageUrl;
+        authHeaderAvatar.classList.remove("hidden");
+        authHeaderInitials.classList.add("hidden");
+      } else if (authHeaderAvatar && authHeaderInitials) {
+        authHeaderAvatar.classList.add("hidden");
+        authHeaderInitials.textContent = displayName.slice(0, 1).toUpperCase() || "U";
+        authHeaderInitials.classList.remove("hidden");
+      }
+      return;
+    }
+
+    authHeaderUserPill?.classList.add("hidden");
     openAuthModalBtn?.classList.remove("hidden");
 
     if (authSidebarName) authSidebarName.textContent = "Guest Session";
-    if (authSidebarSub) {
-      authSidebarSub.textContent = clerkConfigured
-        ? "Sign in with Google, Apple & more"
-        : "Clerk keys needed for OAuth";
-    }
+    if (authSidebarSub) authSidebarSub.textContent = "Sign in with Google, GitHub or Email";
     if (sidebarSignInBtn) sidebarSignInBtn.textContent = "Sign In";
   }
 
   function openAuthModal() {
     if (!authModalBackdrop) return;
+    hideAuthError();
+    authOAuthHint?.classList.add("hidden");
     authModalBackdrop.classList.remove("hidden");
-
-    if (clerkConfigured && clerkInstance && !clerkInstance.user) {
-      authSetupGuide?.classList.add("hidden");
-      clerkSignInMount?.classList.remove("hidden");
-      if (!clerkSignInMounted && clerkSignInMount && typeof clerkInstance.mountSignIn === "function") {
-        clerkInstance.mountSignIn(clerkSignInMount, {
-          appearance: {
-            variables: {
-              colorPrimary: "#34d399",
-              colorBackground: "#10182d",
-              colorText: "#f1f5f9",
-              colorInputBackground: "rgba(255, 255, 255, 0.06)",
-              colorInputText: "#f1f5f9",
-            },
-          },
-        });
-        clerkSignInMounted = true;
-      }
-      return;
-    }
-
-    clerkSignInMount?.classList.add("hidden");
-    authSetupGuide?.classList.remove("hidden");
   }
 
   function closeAuthModal() {
@@ -465,25 +545,24 @@
 
   async function initAuth() {
     try {
-      const res = await fetch("/api/auth/config");
-      if (!res.ok) throw new Error("Failed to load auth config");
-      const data = await res.json();
-      clerkConfigured = Boolean(data.clerkConfigured && data.publishableKey);
+      const url = new URL(window.location.href);
+      const authError = url.searchParams.get("auth_error");
+      if (authError) {
+        url.searchParams.delete("auth_error");
+        window.history.replaceState({}, "", url.pathname + url.search + url.hash);
+        openAuthModal();
+        showAuthError(`Sign-in error: ${authError.replace(/_/g, " ")}.`);
+      }
 
-      if (clerkConfigured) {
-        const clerkPkg = await import("https://cdn.jsdelivr.net/npm/@clerk/clerk-js@latest/dist/clerk.browser.js");
-        const ClerkCtor = clerkPkg?.Clerk || clerkPkg?.default;
-        if (typeof ClerkCtor === "function") {
-          const clerk = new ClerkCtor(data.publishableKey);
-          await clerk.load();
-          clerkInstance = clerk;
-          clerk.addListener(() => {
-            updateAuthUi();
-          });
-        }
+      const res = await fetch("/api/auth/config");
+      if (res.ok) {
+        const data = await res.json();
+        authProviders = data.providers || authProviders;
+        authCallbacks = data.callbacks || authCallbacks;
+        currentUser = data.user || null;
       }
     } catch (err) {
-      console.warn("Clerk initialization skipped:", err?.message || err);
+      console.warn("Auth config check skipped:", err?.message || err);
     } finally {
       updateAuthUi();
     }
@@ -979,7 +1058,7 @@
     try {
       const response = await fetch("/api/export", {
         method: "POST",
-        headers: await getAuthHeaders({ "Content-Type": "application/json" }),
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           format,
           title,
@@ -1238,7 +1317,7 @@
           const base64 = await readFileAsBase64(file);
           const parseRes = await fetch("/api/parse-file", {
             method: "POST",
-            headers: await getAuthHeaders({ "Content-Type": "application/json" }),
+            headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ name: file.name, data: base64 }),
           });
           const parsed = await parseRes.json();
@@ -1493,7 +1572,7 @@
     try {
       const response = await fetch("/api/chat", {
         method: "POST",
-        headers: await getAuthHeaders({ "Content-Type": "application/json" }),
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           model: selectedModel,
           persona: selectedPersona,
