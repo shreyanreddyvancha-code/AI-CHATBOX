@@ -80,6 +80,24 @@ function parseMarkdownBlocks(markdown) {
       continue;
     }
 
+    if (/^\|?[\s:-]+\|[\s|:-]*$/.test(trimmed)) {
+      flushParagraph();
+      continue;
+    }
+
+    if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
+      flushParagraph();
+      const cells = trimmed
+        .slice(1, -1)
+        .split("|")
+        .map((c) => cleanInline(c))
+        .filter(Boolean);
+      if (cells.length > 0) {
+        blocks.push({ type: "paragraph", text: cells.join("  —  ") });
+      }
+      continue;
+    }
+
     const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
     if (headingMatch) {
       flushParagraph();
@@ -91,7 +109,14 @@ function parseMarkdownBlocks(markdown) {
       continue;
     }
 
-    const bulletMatch = trimmed.match(/^(?:[-*+]|\d+\.)\s+(.+)$/);
+    const numberedMatch = trimmed.match(/^(\d+\.)\s+(.+)$/);
+    if (numberedMatch) {
+      flushParagraph();
+      blocks.push({ type: "numbered", number: numberedMatch[1], text: numberedMatch[2] });
+      continue;
+    }
+
+    const bulletMatch = trimmed.match(/^[-*+]\s+(.+)$/);
     if (bulletMatch) {
       flushParagraph();
       blocks.push({ type: "bullet", text: bulletMatch[1] });
@@ -146,6 +171,16 @@ export async function generateDocxBuffer({ title, content }) {
           text: block.text,
           heading: levelMap[block.level] || HeadingLevel.HEADING_2,
           spacing: { before: 200, after: 100 },
+        })
+      );
+    } else if (block.type === "numbered") {
+      children.push(
+        new Paragraph({
+          children: [
+            new TextRun({ text: `${block.number} `, bold: true, size: 22 }),
+            ...parseBoldRuns(block.text, { size: 22 }),
+          ],
+          spacing: { before: 100, after: 80 },
         })
       );
     } else if (block.type === "bullet") {
@@ -261,6 +296,8 @@ export async function generatePptxBuffer({ title, content }) {
 
     if (block.type === "bullet") {
       currentSection.items.push({ text: cleanInline(block.text), bullet: true });
+    } else if (block.type === "numbered") {
+      currentSection.items.push({ text: `${block.number} ${cleanInline(block.text)}`, bullet: false });
     } else if (block.type === "code") {
       currentSection.items.push({ text: block.text.slice(0, 420), bullet: false, code: true });
     } else if (block.type === "paragraph") {
@@ -416,6 +453,18 @@ export function generatePdfBuffer({ title, content }) {
         } else {
           doc.moveDown(0.2);
         }
+      } else if (block.type === "numbered") {
+        doc
+          .font("Helvetica-Bold")
+          .fontSize(11)
+          .fillColor("#111827")
+          .text(`${block.number} `, { continued: true, lineGap: 3 });
+        doc
+          .font("Helvetica")
+          .fontSize(11)
+          .fillColor("#1F2937")
+          .text(cleanInline(block.text), { lineGap: 3 });
+        doc.moveDown(0.2);
       } else if (block.type === "bullet") {
         doc
           .font("Helvetica")

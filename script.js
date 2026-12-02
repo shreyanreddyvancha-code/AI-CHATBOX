@@ -481,9 +481,62 @@
   function detectRequestedDocFormat(promptText) {
     const p = String(promptText || "").toLowerCase();
     if (/\b(pptx|powerpoint|ppt|slide\s*deck|slides|presentation)\b/.test(p)) return "pptx";
-    if (/\b(docx|word\s*doc|word\s*document|ms\s*word)\b/.test(p)) return "docx";
+    if (/\b(docx|word\s*doc|word\s*document|ms\s*word|word\s*file|in\s+doc|as\s+(?:a\s+)?doc|\.doc)\b/.test(p)) {
+      return "docx";
+    }
     if (/\bpdf\b/.test(p)) return "pdf";
     return null;
+  }
+
+  function getDocFormatMeta(format) {
+    if (format === "docx") return { badge: "DOCX", label: "Word Document (.docx)" };
+    if (format === "pptx") return { badge: "PPTX", label: "PowerPoint Deck (.pptx)" };
+    if (format === "pdf") return { badge: "PDF", label: "PDF Document (.pdf)" };
+    return null;
+  }
+
+  function extractDocTitle(rawText, fallbackTitle) {
+    const match = String(rawText || "").match(/^#\s+(.+)$/m);
+    if (match?.[1]) {
+      return match[1].replace(/\*\*|`/g, "").trim();
+    }
+    return fallbackTitle || "NovaChat Document";
+  }
+
+  function renderDocFileCard(row, format, title, rawText) {
+    const bubble = row.querySelector(".message-bubble");
+    if (!bubble || !format) return null;
+    bubble.querySelector(".doc-file-card")?.remove();
+
+    const meta = getDocFormatMeta(format);
+    if (!meta) return null;
+
+    const docTitle = extractDocTitle(rawText, title);
+    const filename = `${slugifyTitle(docTitle)}.${format}`;
+
+    const card = document.createElement("div");
+    card.className = "doc-file-card";
+    card.innerHTML = `
+      <div class="doc-file-info">
+        <span class="doc-file-badge">${meta.badge}</span>
+        <div class="doc-file-meta">
+          <span class="doc-file-name"></span>
+          <span class="doc-file-type">${meta.label}</span>
+        </div>
+      </div>
+      <button class="doc-file-download-btn" type="button">
+        <span>Download .${format}</span>
+      </button>
+    `;
+
+    card.querySelector(".doc-file-name").textContent = filename;
+    const dlBtn = card.querySelector(".doc-file-download-btn");
+    dlBtn.addEventListener("click", () => {
+      downloadGeneratedDocument(format, docTitle, row.dataset.rawText || rawText, dlBtn);
+    });
+
+    bubble.insertBefore(card, bubble.firstChild);
+    return dlBtn;
   }
 
   function buildChatMarkdown(chat) {
@@ -661,6 +714,9 @@
     } else {
       contentEl.innerHTML = formatAIContent(content);
       attachCodeCopyHandlers(contentEl);
+      if (preferredFormat) {
+        renderDocFileCard(row, preferredFormat, getActiveChat()?.title, content);
+      }
     }
 
     const copyBtn = row.querySelector(".copy-msg-btn");
@@ -916,10 +972,10 @@
         rafId = null;
       }
 
-      finalizeAIStream(chat, aiRow, contentEl, actionsEl, accumulated);
+      finalizeAIStream(chat, aiRow, contentEl, actionsEl, accumulated, preferredFormat);
     } catch (err) {
       if (err.name === "AbortError") {
-        finalizeStoppedStream(chat, aiRow, contentEl, actionsEl, accumulated);
+        finalizeStoppedStream(chat, aiRow, contentEl, actionsEl, accumulated, preferredFormat);
         return;
       }
 
@@ -935,7 +991,7 @@
     }
   }
 
-  function finalizeAIStream(chat, aiRow, contentEl, actionsEl, finalText) {
+  function finalizeAIStream(chat, aiRow, contentEl, actionsEl, finalText, preferredFormat = null) {
     setGeneratingState(false);
     activeAbortController = null;
 
@@ -950,15 +1006,26 @@
     aiRow.dataset.rawText = finalText;
     actionsEl.classList.remove("hidden");
 
-    chat.messages.push({ role: "ai", content: finalText });
+    chat.messages.push({
+      role: "ai",
+      content: finalText,
+      ...(preferredFormat ? { preferredFormat } : {}),
+    });
     chat.updatedAt = Date.now();
     saveConversations();
+
+    if (preferredFormat) {
+      const docTitle = extractDocTitle(finalText, chat.title);
+      const cardBtn = renderDocFileCard(aiRow, preferredFormat, docTitle, finalText);
+      // Automatically download the requested Word/PPT/PDF file right when ready
+      downloadGeneratedDocument(preferredFormat, docTitle, finalText, cardBtn);
+    }
 
     scrollToBottom(false);
     messageInput.focus();
   }
 
-  function finalizeStoppedStream(chat, aiRow, contentEl, actionsEl, partialText) {
+  function finalizeStoppedStream(chat, aiRow, contentEl, actionsEl, partialText, preferredFormat = null) {
     setGeneratingState(false);
     activeAbortController = null;
 
@@ -970,9 +1037,16 @@
       attachCodeCopyHandlers(contentEl);
       aiRow.dataset.rawText = trimmed;
       actionsEl.classList.remove("hidden");
-      chat.messages.push({ role: "ai", content: trimmed });
+      chat.messages.push({
+        role: "ai",
+        content: trimmed,
+        ...(preferredFormat ? { preferredFormat } : {}),
+      });
       chat.updatedAt = Date.now();
       saveConversations();
+      if (preferredFormat) {
+        renderDocFileCard(aiRow, preferredFormat, chat.title, trimmed);
+      }
     }
     messageInput.focus();
   }
