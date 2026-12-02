@@ -4,6 +4,7 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
+import { clerkMiddleware, clerkClient, getAuth } from "@clerk/express";
 import { GoogleGenAI } from "@google/genai";
 import { extractTextFromDocx, generateDocumentBuffer } from "./documentGenerator.js";
 
@@ -66,8 +67,35 @@ function formatErrorMessage(err) {
   return base;
 }
 
+function getClerkKeys() {
+  const publishableKey = (
+    process.env.CLERK_PUBLISHABLE_KEY ||
+    process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY ||
+    ""
+  ).trim();
+  const secretKey = (process.env.CLERK_SECRET_KEY || "").trim();
+  return {
+    publishableKey,
+    secretKey,
+    configured: Boolean(publishableKey && secretKey),
+  };
+}
+
 const app = express();
 app.use(express.json({ limit: "4.4mb" }));
+
+const initialClerkKeys = getClerkKeys();
+if (initialClerkKeys.configured) {
+  if (!process.env.CLERK_PUBLISHABLE_KEY) {
+    process.env.CLERK_PUBLISHABLE_KEY = initialClerkKeys.publishableKey;
+  }
+  app.use(
+    clerkMiddleware({
+      publishableKey: initialClerkKeys.publishableKey,
+      secretKey: initialClerkKeys.secretKey,
+    })
+  );
+}
 
 // Expose only the frontend assets (never .env, server.js, or package.json)
 app.get("/", (_req, res) => {
@@ -84,12 +112,70 @@ app.get("/script.js", (_req, res) => {
 });
 
 app.get("/api/health", (_req, res) => {
+  const { configured: clerkConfigured } = getClerkKeys();
   res.json({
     ok: true,
     configured: Boolean(getApiKey()),
+    clerkConfigured,
     model: GEMINI_MODEL,
     models: ALLOWED_MODELS,
   });
+});
+
+app.get("/api/auth/config", (_req, res) => {
+  const { publishableKey, configured } = getClerkKeys();
+  res.json({
+    clerkConfigured: configured,
+    publishableKey: configured ? publishableKey : "",
+  });
+});
+
+app.get("/api/auth/me", async (req, res) => {
+  const { configured } = getClerkKeys();
+  if (!configured) {
+    return res.json({
+      authenticated: false,
+      clerkConfigured: false,
+      user: null,
+    });
+  }
+
+  try {
+    const auth = getAuth(req);
+    if (!auth || !auth.isAuthenticated || !auth.userId) {
+      return res.json({
+        authenticated: false,
+        clerkConfigured: true,
+        user: null,
+      });
+    }
+
+    const user = await clerkClient.users.getUser(auth.userId);
+    const primaryEmail =
+      user.emailAddresses?.find((e) => e.id === user.primaryEmailAddressId)?.emailAddress ||
+      user.emailAddresses?.[0]?.emailAddress ||
+      "";
+
+    return res.json({
+      authenticated: true,
+      clerkConfigured: true,
+      user: {
+        id: user.id,
+        firstName: user.firstName || "",
+        lastName: user.lastName || "",
+        fullName: [user.firstName, user.lastName].filter(Boolean).join(" ").trim() || primaryEmail || "Signed-in User",
+        email: primaryEmail,
+        imageUrl: user.imageUrl || "",
+      },
+    });
+  } catch (err) {
+    console.warn("Clerk /api/auth/me lookup warning:", err?.message || err);
+    return res.json({
+      authenticated: false,
+      clerkConfigured: true,
+      user: null,
+    });
+  }
 });
 
 const PERSONA_PROMPTS = {

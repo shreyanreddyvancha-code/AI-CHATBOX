@@ -63,6 +63,14 @@
       </nav>
 
       <div class="sidebar-footer">
+        <div id="authSidebarCard" class="auth-sidebar-card">
+          <div class="auth-sidebar-info">
+            <span id="authSidebarName" class="auth-sidebar-name">Guest Session</span>
+            <span id="authSidebarSub" class="auth-sidebar-sub">Sign in with Google, Apple & more</span>
+          </div>
+          <button id="sidebarSignInBtn" class="glass-mini-btn" type="button">Sign In</button>
+        </div>
+
         <div class="status-card">
           <span id="statusDot" class="status-dot" aria-hidden="true"></span>
           <div class="status-text">
@@ -174,6 +182,17 @@
               <path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4 12.5-12.5z" />
             </svg>
           </button>
+
+          <div id="authHeaderSlot" class="auth-header-slot">
+            <button id="openAuthModalBtn" class="top-action-btn glass-auth-trigger" type="button" title="Sign in with Google, Apple, or GitHub">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+                <circle cx="12" cy="7" r="4" />
+              </svg>
+              <span>Sign In</span>
+            </button>
+            <div id="clerkUserButtonMount" class="clerk-user-mount hidden"></div>
+          </div>
         </div>
       </header>
 
@@ -311,6 +330,64 @@
         </p>
       </footer>
     </main>
+  </div>
+
+  <!-- Glassmorphism Sign-In Modal (Clerk Google / Apple / GitHub / Guest) -->
+  <div id="authModalBackdrop" class="auth-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
+    <div class="auth-modal glass-panel">
+      <button id="closeAuthModalBtn" class="icon-btn auth-modal-close" type="button" aria-label="Close sign in dialog">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="18" y1="6" x2="6" y2="18" />
+          <line x1="6" y1="6" x2="18" y2="18" />
+        </svg>
+      </button>
+
+      <div class="auth-modal-header">
+        <div class="brand-logo auth-modal-logo" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <path d="M12 2L14.8 8.5L21.5 11.2L14.8 14L12 20.5L9.2 14L2.5 11.2L9.2 8.5L12 2Z" fill="currentColor" />
+          </svg>
+        </div>
+        <h2 id="authModalTitle" class="auth-modal-title">Sign in to NovaChat</h2>
+        <p id="authModalSubtitle" class="auth-modal-subtitle">
+          Continue with Google, Apple, GitHub, Microsoft, or Email — or chat as a guest.
+        </p>
+      </div>
+
+      <!-- Clerk Live Widget Target (auto-mounted when Clerk keys are configured) -->
+      <div id="clerkSignInMount" class="clerk-signin-mount hidden"></div>
+
+      <!-- Shown only when Clerk keys are not yet configured in .env / Vercel -->
+      <div id="authSetupGuide" class="auth-setup-guide hidden">
+        <div class="auth-provider-preview-grid">
+          <button class="auth-provider-btn" type="button" data-provider="Google">
+            <span class="provider-dot google">G</span>
+            <span>Continue with Google</span>
+          </button>
+          <button class="auth-provider-btn" type="button" data-provider="Apple">
+            <span class="provider-dot apple"></span>
+            <span>Continue with Apple</span>
+          </button>
+          <button class="auth-provider-btn" type="button" data-provider="GitHub">
+            <span class="provider-dot github">GH</span>
+            <span>Continue with GitHub</span>
+          </button>
+          <button class="auth-provider-btn" type="button" data-provider="Microsoft">
+            <span class="provider-dot ms">MS</span>
+            <span>Continue with Microsoft</span>
+          </button>
+        </div>
+        <p id="authConfigHint" class="auth-config-hint">
+          Add <code>CLERK_PUBLISHABLE_KEY</code> and <code>CLERK_SECRET_KEY</code> to <code>.env</code> and Vercel Environment Variables (or install Clerk from Vercel Marketplace) to activate live Google, Apple, and GitHub sign-in.
+        </p>
+      </div>
+
+      <div class="auth-modal-footer">
+        <button id="continueGuestBtn" class="guest-continue-btn" type="button">
+          Continue as Guest
+        </button>
+      </div>
+    </div>
   </div>
 
   <script src="script.js"></script>

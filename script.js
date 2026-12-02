@@ -10,6 +10,7 @@
   const PERSONA_STORAGE_KEY = "novachat_persona_v1";
   const THEME_STORAGE_KEY = "novachat_slide_theme_v1";
   const WEB_SEARCH_KEY = "novachat_websearch_v1";
+  const GUEST_DISMISS_KEY = "novachat_guest_mode";
   const MAX_IMAGE_BYTES = 2.5 * 1024 * 1024; // Keep well under Vercel's 4.5 MB body limit
   const MAX_DOC_BYTES = 2.5 * 1024 * 1024;
   const MAX_TEXT_BYTES = 100 * 1024;
@@ -50,6 +51,18 @@
   const sendIcon = document.getElementById("sendIcon");
   const stopIcon = document.getElementById("stopIcon");
 
+  const authSidebarName = document.getElementById("authSidebarName");
+  const authSidebarSub = document.getElementById("authSidebarSub");
+  const sidebarSignInBtn = document.getElementById("sidebarSignInBtn");
+  const openAuthModalBtn = document.getElementById("openAuthModalBtn");
+  const clerkUserButtonMount = document.getElementById("clerkUserButtonMount");
+  const authModalBackdrop = document.getElementById("authModalBackdrop");
+  const closeAuthModalBtn = document.getElementById("closeAuthModalBtn");
+  const clerkSignInMount = document.getElementById("clerkSignInMount");
+  const authSetupGuide = document.getElementById("authSetupGuide");
+  const authConfigHint = document.getElementById("authConfigHint");
+  const continueGuestBtn = document.getElementById("continueGuestBtn");
+
   // Application State
   let conversations = loadConversations();
   let activeChatId = conversations.length > 0 ? conversations[0].id : null;
@@ -63,6 +76,10 @@
   let speechRecognition = null;
   let isRecordingVoice = false;
   let activeSpeakBtn = null;
+  let clerkInstance = null;
+  let clerkConfigured = false;
+  let clerkUserMounted = false;
+  let clerkSignInMounted = false;
 
   // ========================================================================
   // Initialization
@@ -81,6 +98,7 @@
     bindEvents();
     updateComposerState();
     checkBackendHealth();
+    initAuth();
   }
 
   function loadPreference(key, fallback) {
@@ -301,12 +319,174 @@
       submitUserMessage(text);
     });
 
-    // Close mobile sidebar on Escape
+    // Close mobile sidebar or auth modal on Escape
     document.addEventListener("keydown", (event) => {
       if (event.key === "Escape") {
         closeMobileSidebar();
+        closeAuthModal();
       }
     });
+
+    // Authentication modal & guest mode
+    openAuthModalBtn?.addEventListener("click", openAuthModal);
+    sidebarSignInBtn?.addEventListener("click", () => {
+      if (clerkInstance?.user && typeof clerkInstance.openUserProfile === "function") {
+        clerkInstance.openUserProfile();
+      } else {
+        openAuthModal();
+      }
+    });
+    closeAuthModalBtn?.addEventListener("click", closeAuthModal);
+    authModalBackdrop?.addEventListener("click", (event) => {
+      if (event.target === authModalBackdrop) {
+        closeAuthModal();
+      }
+    });
+    continueGuestBtn?.addEventListener("click", () => {
+      try {
+        sessionStorage.setItem(GUEST_DISMISS_KEY, "1");
+      } catch {
+        // Ignore storage restrictions
+      }
+      closeAuthModal();
+    });
+
+    document.querySelectorAll(".auth-provider-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (!authConfigHint) return;
+        authConfigHint.classList.remove("pulse-hint");
+        void authConfigHint.offsetWidth;
+        authConfigHint.classList.add("pulse-hint");
+        const provider = btn.getAttribute("data-provider") || "Social";
+        authConfigHint.innerHTML = `To activate <strong>${provider}</strong> login, add <code>CLERK_PUBLISHABLE_KEY</code> and <code>CLERK_SECRET_KEY</code> to <code>.env</code> and Vercel Environment Variables, and enable ${provider} in your Clerk dashboard.`;
+      });
+    });
+  }
+
+  // ========================================================================
+  // Authentication (Clerk Google / Apple / GitHub / Microsoft & Guest Mode)
+  // ========================================================================
+
+  async function getAuthHeaders(extra = {}) {
+    const headers = { ...extra };
+    try {
+      const token = await clerkInstance?.session?.getToken();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+    } catch {
+      // Fall back to guest headers if token refresh fails
+    }
+    return headers;
+  }
+
+  function updateAuthUi() {
+    const user = clerkInstance?.user || null;
+    if (user) {
+      const primaryEmail =
+        user.primaryEmailAddress?.emailAddress ||
+        user.emailAddresses?.[0]?.emailAddress ||
+        "";
+      const displayName =
+        user.fullName ||
+        [user.firstName, user.lastName].filter(Boolean).join(" ").trim() ||
+        primaryEmail ||
+        "Signed-in User";
+
+      if (authSidebarName) authSidebarName.textContent = displayName;
+      if (authSidebarSub) authSidebarSub.textContent = primaryEmail || "Signed in via Clerk";
+      if (sidebarSignInBtn) sidebarSignInBtn.textContent = "Account";
+
+      openAuthModalBtn?.classList.add("hidden");
+      if (clerkUserButtonMount) {
+        clerkUserButtonMount.classList.remove("hidden");
+        if (!clerkUserMounted && typeof clerkInstance.mountUserButton === "function") {
+          clerkInstance.mountUserButton(clerkUserButtonMount);
+          clerkUserMounted = true;
+        }
+      }
+      closeAuthModal();
+      return;
+    }
+
+    if (clerkUserMounted && clerkUserButtonMount) {
+      try {
+        clerkInstance?.unmountUserButton?.(clerkUserButtonMount);
+      } catch {
+        // Ignore unmount errors
+      }
+      clerkUserButtonMount.innerHTML = "";
+      clerkUserMounted = false;
+    }
+
+    clerkUserButtonMount?.classList.add("hidden");
+    openAuthModalBtn?.classList.remove("hidden");
+
+    if (authSidebarName) authSidebarName.textContent = "Guest Session";
+    if (authSidebarSub) {
+      authSidebarSub.textContent = clerkConfigured
+        ? "Sign in with Google, Apple & more"
+        : "Clerk keys needed for OAuth";
+    }
+    if (sidebarSignInBtn) sidebarSignInBtn.textContent = "Sign In";
+  }
+
+  function openAuthModal() {
+    if (!authModalBackdrop) return;
+    authModalBackdrop.classList.remove("hidden");
+
+    if (clerkConfigured && clerkInstance && !clerkInstance.user) {
+      authSetupGuide?.classList.add("hidden");
+      clerkSignInMount?.classList.remove("hidden");
+      if (!clerkSignInMounted && clerkSignInMount && typeof clerkInstance.mountSignIn === "function") {
+        clerkInstance.mountSignIn(clerkSignInMount, {
+          appearance: {
+            variables: {
+              colorPrimary: "#34d399",
+              colorBackground: "#10182d",
+              colorText: "#f1f5f9",
+              colorInputBackground: "rgba(255, 255, 255, 0.06)",
+              colorInputText: "#f1f5f9",
+            },
+          },
+        });
+        clerkSignInMounted = true;
+      }
+      return;
+    }
+
+    clerkSignInMount?.classList.add("hidden");
+    authSetupGuide?.classList.remove("hidden");
+  }
+
+  function closeAuthModal() {
+    authModalBackdrop?.classList.add("hidden");
+  }
+
+  async function initAuth() {
+    try {
+      const res = await fetch("/api/auth/config");
+      if (!res.ok) throw new Error("Failed to load auth config");
+      const data = await res.json();
+      clerkConfigured = Boolean(data.clerkConfigured && data.publishableKey);
+
+      if (clerkConfigured) {
+        const clerkPkg = await import("https://cdn.jsdelivr.net/npm/@clerk/clerk-js@latest/dist/clerk.browser.js");
+        const ClerkCtor = clerkPkg?.Clerk || clerkPkg?.default;
+        if (typeof ClerkCtor === "function") {
+          const clerk = new ClerkCtor(data.publishableKey);
+          await clerk.load();
+          clerkInstance = clerk;
+          clerk.addListener(() => {
+            updateAuthUi();
+          });
+        }
+      }
+    } catch (err) {
+      console.warn("Clerk initialization skipped:", err?.message || err);
+    } finally {
+      updateAuthUi();
+    }
   }
 
   // ========================================================================
@@ -799,7 +979,7 @@
     try {
       const response = await fetch("/api/export", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: await getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           format,
           title,
@@ -1058,7 +1238,7 @@
           const base64 = await readFileAsBase64(file);
           const parseRes = await fetch("/api/parse-file", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: await getAuthHeaders({ "Content-Type": "application/json" }),
             body: JSON.stringify({ name: file.name, data: base64 }),
           });
           const parsed = await parseRes.json();
@@ -1313,7 +1493,7 @@
     try {
       const response = await fetch("/api/chat", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: await getAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           model: selectedModel,
           persona: selectedPersona,
