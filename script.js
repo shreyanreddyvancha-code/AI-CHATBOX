@@ -112,6 +112,18 @@
     updateComposerState();
     checkBackendHealth();
     initAuth();
+
+    if (!window.katex) {
+      window.addEventListener(
+        "load",
+        () => {
+          if (window.katex && getActiveChat()?.messages?.length) {
+            renderActiveChat();
+          }
+        },
+        { once: true }
+      );
+    }
   }
 
   function loadPreference(key, fallback) {
@@ -1773,21 +1785,49 @@
       .replace(/'/g, "&#39;");
   }
 
-  function formatInline(text) {
+  function renderLatexExpr(expr, displayMode) {
+    const clean = String(expr || "").trim();
+    if (!clean) return "";
+    if (window.katex && typeof window.katex.renderToString === "function") {
+      try {
+        return window.katex.renderToString(clean, {
+          displayMode,
+          throwOnError: false,
+          strict: false,
+          trust: false,
+        });
+      } catch {
+        // Fall through to escaped fallback
+      }
+    }
+    return displayMode
+      ? `<pre class="math-fallback">${escapeHtml(clean)}</pre>`
+      : `<code>${escapeHtml(clean)}</code>`;
+  }
+
+  function formatInline(text, inlineCodes = [], mathInlines = []) {
     let html = escapeHtml(text);
+    // Restore protected inline code spans after escaping
+    html = html.replace(/%%INLCODE(\d+)%%/g, (_, idx) => inlineCodes[Number(idx)] || "");
     // Inline code `...`
     html = html.replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>');
     // Bold **...**
     html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     // Italic *...* (single asterisks not part of **)
     html = html.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+    // Restore KaTeX-rendered inline math last so markdown never alters LaTeX symbols
+    html = html.replace(/%%MATHINL(\d+)%%/g, (_, idx) => mathInlines[Number(idx)] || "");
     return html;
   }
 
   function formatAIContent(rawText, images = []) {
     const codeBlocks = [];
+    const inlineCodes = [];
+    const mathBlocks = [];
+    const mathInlines = [];
     const imageBlocks = [];
-    // Extract fenced code blocks first so their contents aren't altered
+
+    // 1. Extract fenced code blocks first so their contents aren't altered
     const withCodePlaceholders = rawText.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => {
       const idx = codeBlocks.length;
       const safeLang = escapeHtml(lang || "code");
@@ -1804,7 +1844,40 @@
       return `\n__CODE_BLOCK_${idx}__\n`;
     });
 
-    const withPlaceholders = withCodePlaceholders.replace(
+    // 2. Protect inline backtick code spans before LaTeX math extraction
+    const withInlineCodeProtected = withCodePlaceholders.replace(/`([^`\n]+)`/g, (_, code) => {
+      const idx = inlineCodes.length;
+      inlineCodes.push(`<code class="inline-code">${escapeHtml(code)}</code>`);
+      return `%%INLCODE${idx}%%`;
+    });
+
+    // 3. Extract display math blocks ($$...$$ and \[...\]) before Markdown parsing
+    const withDisplayMath = withInlineCodeProtected.replace(
+      /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g,
+      (_, d1, d2) => {
+        const expr = d1 !== undefined ? d1 : d2;
+        const idx = mathBlocks.length;
+        mathBlocks.push(`<div class="math-block">${renderLatexExpr(expr, true)}</div>`);
+        return `\n__MATH_BLOCK_${idx}__\n`;
+      }
+    );
+
+    // 4. Extract inline math ($...$ and \(...\)) before Markdown escapes _ or * or \
+    const withInlineMath = withDisplayMath.replace(
+      /\\\(([\s\S]+?)\\\)|(?<!\\)\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)/g,
+      (full, p1, p2) => {
+        const expr = p1 !== undefined ? p1 : p2;
+        const trimmedExpr = String(expr || "").trim();
+        if (!trimmedExpr || (p2 !== undefined && /^\d[\d,.\s]*$/.test(trimmedExpr))) {
+          return full;
+        }
+        const idx = mathInlines.length;
+        mathInlines.push(`<span class="math-inline">${renderLatexExpr(trimmedExpr, false)}</span>`);
+        return `%%MATHINL${idx}%%`;
+      }
+    );
+
+    const withPlaceholders = withInlineMath.replace(
       /!\[([^\]]*)\]\((?:attachment|image):(\d+)\)/gi,
       (_, caption, num) => {
         const idx = imageBlocks.length;
@@ -1831,16 +1904,18 @@
     let listItems = [];
     let tableLines = [];
 
+    const renderInline = (lineText) => formatInline(lineText, inlineCodes, mathInlines);
+
     const flushParagraph = () => {
       if (paragraphLines.length === 0) return;
-      const joined = paragraphLines.map((l) => formatInline(l)).join("<br />");
+      const joined = paragraphLines.map((l) => renderInline(l)).join("<br />");
       htmlParts.push(`<p>${joined}</p>`);
       paragraphLines = [];
     };
 
     const flushList = () => {
       if (!listType || listItems.length === 0) return;
-      const itemsHtml = listItems.map((item) => `<li>${formatInline(item)}</li>`).join("");
+      const itemsHtml = listItems.map((item) => `<li>${renderInline(item)}</li>`).join("");
       htmlParts.push(`<${listType}>${itemsHtml}</${listType}>`);
       listType = null;
       listItems = [];
@@ -1872,14 +1947,14 @@
       if (headers.length > 0) {
         html +=
           "<thead><tr>" +
-          headers.map((h) => `<th>${formatInline(h)}</th>`).join("") +
+          headers.map((h) => `<th>${renderInline(h)}</th>`).join("") +
           "</tr></thead>";
       }
       if (bodyRows.length > 0) {
         html +=
           "<tbody>" +
           bodyRows
-            .map((r) => `<tr>${r.map((c) => `<td>${formatInline(c)}</td>`).join("")}</tr>`)
+            .map((r) => `<tr>${r.map((c) => `<td>${renderInline(c)}</td>`).join("")}</tr>`)
             .join("") +
           "</tbody>";
       }
@@ -1914,6 +1989,14 @@
         continue;
       }
 
+      const mathMatch = trimmed.match(/^__MATH_BLOCK_(\d+)__$/);
+      if (mathMatch) {
+        flushParagraph();
+        flushList();
+        htmlParts.push(mathBlocks[Number(mathMatch[1])]);
+        continue;
+      }
+
       const imgMatch = trimmed.match(/^__IMG_BLOCK_(\d+)__$/);
       if (imgMatch) {
         flushParagraph();
@@ -1934,7 +2017,7 @@
         flushParagraph();
         flushList();
         const level = headingMatch[1].length;
-        htmlParts.push(`<h${level}>${formatInline(headingMatch[2])}</h${level}>`);
+        htmlParts.push(`<h${level}>${renderInline(headingMatch[2])}</h${level}>`);
         continue;
       }
 

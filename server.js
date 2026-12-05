@@ -273,6 +273,47 @@ app.get("/script.js", (_req, res) => {
   res.sendFile(path.join(__dirname, "script.js"));
 });
 
+function renderLegalPage(title, bodyHtml) {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${title} — NovaChat</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body style="overflow:auto;background:#060913;color:#f4f7ff;font-family:Inter,-apple-system,sans-serif;padding:40px 20px;">
+  <main style="max-width:720px;margin:0 auto;padding:28px;border-radius:20px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.14);">
+    <h1 style="margin:0 0 14px;font-size:24px;">${title}</h1>
+    ${bodyHtml}
+    <p style="margin-top:24px;"><a href="/" style="color:#34d399;text-decoration:none;font-weight:600;">← Back to NovaChat</a></p>
+  </main>
+</body>
+</html>`;
+}
+
+app.get("/privacy", (_req, res) => {
+  res.type("html").send(
+    renderLegalPage(
+      "Privacy Policy",
+      `<p>NovaChat respects your privacy. When you sign in with Google, GitHub, or Email, NovaChat only requests your basic profile details (name, email address, and profile avatar) to display your signed-in account inside the app.</p>
+       <p>Chat conversations remain stored locally in your browser's storage and are sent only to the configured AI model API to generate responses when you submit a message.</p>
+       <p>For questions or data deletion requests, contact <a href="mailto:shreyanreddyvancha@gmail.com" style="color:#34d399;">shreyanreddyvancha@gmail.com</a>.</p>`
+    )
+  );
+});
+
+app.get("/terms", (_req, res) => {
+  res.type("html").send(
+    renderLegalPage(
+      "Terms of Service",
+      `<p>NovaChat is an AI chat and document export assistant powered by Google Gemini. You may use NovaChat as a guest or sign in using Google, GitHub, or Email.</p>
+       <p>Please do not submit unlawful, harmful, or abusive content. AI responses and generated documents are provided as-is for informational and productivity purposes.</p>
+       <p>Contact: <a href="mailto:shreyanreddyvancha@gmail.com" style="color:#34d399;">shreyanreddyvancha@gmail.com</a>.</p>`
+    )
+  );
+});
+
 app.get("/api/health", (req, res) => {
   const oauth = getOAuthConfig(req);
   res.json({

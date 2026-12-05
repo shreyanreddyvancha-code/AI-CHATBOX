@@ -23,8 +23,57 @@ const PptxGenJS = require("pptxgenjs");
 const PptxGen = PptxGenJS?.default || PptxGenJS;
 const PdfDoc = PDFDocument?.default || PDFDocument;
 
+function cleanLatexMath(text) {
+  let s = String(text || "");
+  s = s
+    .replace(
+      /\\begin\{([bpvV]?matrix)\}([\s\S]*?)\\end\{\1\}/g,
+      (_, _env, body) => {
+        const rows = body
+          .split(/\\\\/)
+          .map((r) => r.trim().replace(/\s*&\s*/g, "  "))
+          .filter(Boolean);
+        return `[ ${rows.join(" ;  ")} ]`;
+      }
+    )
+    .replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, "($1)/($2)")
+    .replace(/\\sqrt\{([^{}]+)\}/g, "√($1)")
+    .replace(/\\text\{([^{}]+)\}/g, "$1")
+    .replace(/\\mathbf\{([^{}]+)\}/g, "$1")
+    .replace(/\\left\s*([\[({|])/g, "$1")
+    .replace(/\\right\s*([\])}|])/g, "$1")
+    .replace(/\\(?:left|right)\./g, "")
+    .replace(/\\lambda\b/g, "λ")
+    .replace(/\\alpha\b/g, "α")
+    .replace(/\\beta\b/g, "β")
+    .replace(/\\gamma\b/g, "γ")
+    .replace(/\\delta\b/g, "δ")
+    .replace(/\\theta\b/g, "θ")
+    .replace(/\\sigma\b/g, "σ")
+    .replace(/\\omega\b/g, "ω")
+    .replace(/\\Delta\b/g, "Δ")
+    .replace(/\\Sigma\b/g, "Σ")
+    .replace(/\\pi\b/g, "π")
+    .replace(/\\cdot\b/g, "·")
+    .replace(/\\times\b/g, "×")
+    .replace(/\\pm\b/g, "±")
+    .replace(/\\leq\b/g, "≤")
+    .replace(/\\geq\b/g, "≥")
+    .replace(/\\neq\b/g, "≠")
+    .replace(/\\approx\b/g, "≈")
+    .replace(/\\infty\b/g, "∞")
+    .replace(/\\rightarrow\b/g, "→")
+    .replace(/\\Rightarrow\b/g, "⇒")
+    .replace(/\\det\b/g, "det")
+    .replace(/\\(?:quad|qquad)\b/g, " ")
+    .replace(/\\\[|\\\]|\\\(|\\\)/g, "")
+    .replace(/\$\$([\s\S]*?)\$\$/g, "$1")
+    .replace(/\$([^$\n]+?)\$/g, "$1");
+  return s;
+}
+
 function cleanInline(text) {
-  return String(text || "")
+  return cleanLatexMath(text)
     .replace(/\*\*([^*]+)\*\*/g, "$1")
     .replace(/\*([^*]+)\*/g, "$1")
     .replace(/`([^`]+)`/g, "$1")
@@ -32,7 +81,7 @@ function cleanInline(text) {
 }
 
 function parseBoldRuns(text, baseOptions = {}) {
-  const parts = String(text || "").split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  const parts = cleanLatexMath(text).split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
   return parts
     .filter((p) => p.length > 0)
     .map((part) => {
