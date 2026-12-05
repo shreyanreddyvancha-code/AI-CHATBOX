@@ -8,6 +8,14 @@ import { fileURLToPath } from "node:url";
 import express from "express";
 import { GoogleGenAI } from "@google/genai";
 import { extractTextFromDocx, generateDocumentBuffer } from "./documentGenerator.js";
+import {
+  ensureUserDatabase,
+  getDbId,
+  getStorageMode,
+  readEmailUsersRegistry,
+  updateUserDatabase,
+  writeEmailUserRecord,
+} from "./userDb.js";
 
 // Prefer IPv4 on Windows to prevent transient Node fetch/undici IPv6 timeouts
 dns.setDefaultResultOrder("ipv4first");
@@ -71,9 +79,6 @@ function formatErrorMessage(err) {
 const SESSION_COOKIE = "novachat_session";
 const OAUTH_STATE_COOKIE = "novachat_oauth_state";
 const VAULT_COOKIE = "novachat_vault";
-const USERS_STORE_PATH = process.env.VERCEL
-  ? "/tmp/novachat-users.json"
-  : path.join(__dirname, ".novachat-users.json");
 
 function getSessionSecret() {
   const seed = (
@@ -177,8 +182,10 @@ function getOAuthConfig(req) {
 }
 
 function setSignedSession(res, req, user) {
+  const userId = String(user.id || "");
   const cleanUser = {
-    id: String(user.id || ""),
+    id: userId,
+    dbId: userId ? getDbId(userId) : "",
     fullName: String(user.fullName || user.email || "NovaChat User"),
     email: String(user.email || ""),
     provider: String(user.provider || "email"),
@@ -214,24 +221,6 @@ function verifyPassword(password, salt, expectedHash) {
   const actual = crypto.scryptSync(String(password), String(salt), 64);
   const expected = Buffer.from(String(expectedHash), "hex");
   return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
-}
-
-function readLocalUsers() {
-  try {
-    if (!fs.existsSync(USERS_STORE_PATH)) return {};
-    const parsed = JSON.parse(fs.readFileSync(USERS_STORE_PATH, "utf8"));
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeLocalUsers(users) {
-  try {
-    fs.writeFileSync(USERS_STORE_PATH, JSON.stringify(users, null, 2), "utf8");
-  } catch {
-    // Non-fatal in read-only serverless environments
-  }
 }
 
 function getVaultUsers(req) {
@@ -297,7 +286,7 @@ app.get("/privacy", (_req, res) => {
     renderLegalPage(
       "Privacy Policy",
       `<p>NovaChat respects your privacy. When you sign in with Google, GitHub, or Email, NovaChat only requests your basic profile details (name, email address, and profile avatar) to display your signed-in account inside the app.</p>
-       <p>Chat conversations remain stored locally in your browser's storage and are sent only to the configured AI model API to generate responses when you submit a message.</p>
+       <p>Guest chats remain stored locally in your browser's storage. Signed-in users receive their own isolated private chat database keyed to their account, and messages are sent only to the configured AI model API to generate responses when you submit a message.</p>
        <p>For questions or data deletion requests, contact <a href="mailto:shreyanreddyvancha@gmail.com" style="color:#34d399;">shreyanreddyvancha@gmail.com</a>.</p>`
     )
   );
@@ -342,6 +331,7 @@ app.get("/api/auth/config", (req, res) => {
       google: oauth.google.redirectUri,
       github: oauth.github.redirectUri,
     },
+    storageMode: getStorageMode(),
     authenticated: Boolean(user),
     user,
   });
@@ -350,12 +340,13 @@ app.get("/api/auth/config", (req, res) => {
 app.get("/api/auth/me", (req, res) => {
   const user = getSessionUser(req);
   res.json({
+    storageMode: getStorageMode(),
     authenticated: Boolean(user),
     user,
   });
 });
 
-app.post("/api/auth/register", (req, res) => {
+app.post("/api/auth/register", async (req, res) => {
   const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
   const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
   const password = typeof req.body?.password === "string" ? req.body.password : "";
@@ -367,39 +358,53 @@ app.post("/api/auth/register", (req, res) => {
     return res.status(400).json({ error: "Password must be at least 6 characters." });
   }
 
-  const localUsers = readLocalUsers();
-  const vaultUsers = getVaultUsers(req);
-  if (localUsers[email] || vaultUsers[email]) {
-    return res.status(409).json({ error: "An account with this email already exists. Please sign in." });
+  try {
+    const registryUsers = await readEmailUsersRegistry();
+    const vaultUsers = getVaultUsers(req);
+    if (registryUsers[email] || vaultUsers[email]) {
+      return res.status(409).json({ error: "An account with this email already exists. Please sign in." });
+    }
+
+    const fullName = name.length >= 2 ? name.slice(0, 60) : email.split("@")[0];
+    const { salt, hash } = hashPassword(password);
+    const record = {
+      id: `email:${crypto.createHash("sha256").update(email).digest("hex").slice(0, 16)}`,
+      email,
+      fullName,
+      salt,
+      hash,
+      createdAt: Date.now(),
+    };
+
+    await writeEmailUserRecord(record);
+    saveVaultUser(res, req, vaultUsers, record);
+
+    const user = setSignedSession(res, req, {
+      id: record.id,
+      fullName: record.fullName,
+      email: record.email,
+      provider: "email",
+      imageUrl: "",
+    });
+    const db = await ensureUserDatabase(user);
+
+    return res.json({
+      ok: true,
+      user,
+      db: {
+        dbId: db.dbId,
+        storageMode: getStorageMode(),
+        preferences: db.preferences,
+        conversations: db.conversations,
+      },
+    });
+  } catch (err) {
+    console.error("Email registration error:", err);
+    return res.status(500).json({ error: "Could not create account database. Please try again." });
   }
-
-  const fullName = name.length >= 2 ? name.slice(0, 60) : email.split("@")[0];
-  const { salt, hash } = hashPassword(password);
-  const record = {
-    id: `email:${crypto.createHash("sha256").update(email).digest("hex").slice(0, 16)}`,
-    email,
-    fullName,
-    salt,
-    hash,
-    createdAt: Date.now(),
-  };
-
-  localUsers[email] = record;
-  writeLocalUsers(localUsers);
-  saveVaultUser(res, req, vaultUsers, record);
-
-  const user = setSignedSession(res, req, {
-    id: record.id,
-    fullName: record.fullName,
-    email: record.email,
-    provider: "email",
-    imageUrl: "",
-  });
-
-  return res.json({ ok: true, user });
 });
 
-app.post("/api/auth/login", (req, res) => {
+app.post("/api/auth/login", async (req, res) => {
   const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
   const password = typeof req.body?.password === "string" ? req.body.password : "";
 
@@ -407,23 +412,88 @@ app.post("/api/auth/login", (req, res) => {
     return res.status(400).json({ error: "Please enter both email and password." });
   }
 
-  const localUsers = readLocalUsers();
-  const vaultUsers = getVaultUsers(req);
-  const record = localUsers[email] || vaultUsers[email];
+  try {
+    const registryUsers = await readEmailUsersRegistry();
+    const vaultUsers = getVaultUsers(req);
+    const record = registryUsers[email] || vaultUsers[email];
 
-  if (!record || !verifyPassword(password, record.salt, record.hash)) {
-    return res.status(401).json({ error: "Invalid email or password." });
+    if (!record || !verifyPassword(password, record.salt, record.hash)) {
+      return res.status(401).json({ error: "Invalid email or password." });
+    }
+
+    const user = setSignedSession(res, req, {
+      id: record.id,
+      fullName: record.fullName,
+      email: record.email,
+      provider: "email",
+      imageUrl: "",
+    });
+    const db = await ensureUserDatabase(user);
+
+    return res.json({
+      ok: true,
+      user,
+      db: {
+        dbId: db.dbId,
+        storageMode: getStorageMode(),
+        preferences: db.preferences,
+        conversations: db.conversations,
+      },
+    });
+  } catch (err) {
+    console.error("Email login error:", err);
+    return res.status(500).json({ error: "Could not load account database. Please try again." });
+  }
+});
+
+app.get("/api/user-db", async (req, res) => {
+  const user = getSessionUser(req);
+  if (!user || !user.id) {
+    return res.status(401).json({ error: "Sign in required to access your personal database." });
   }
 
-  const user = setSignedSession(res, req, {
-    id: record.id,
-    fullName: record.fullName,
-    email: record.email,
-    provider: "email",
-    imageUrl: "",
-  });
+  try {
+    const db = await ensureUserDatabase(user);
+    return res.json({
+      ok: true,
+      dbId: db.dbId,
+      storageMode: getStorageMode(),
+      createdAt: db.createdAt,
+      updatedAt: db.updatedAt,
+      preferences: db.preferences,
+      conversations: db.conversations,
+    });
+  } catch (err) {
+    console.error("Load user DB error:", err);
+    return res.status(500).json({ error: "Failed to load user database." });
+  }
+});
 
-  return res.json({ ok: true, user });
+app.put("/api/user-db", async (req, res) => {
+  const user = getSessionUser(req);
+  if (!user || !user.id) {
+    return res.status(401).json({ error: "Sign in required to save to your personal database." });
+  }
+
+  try {
+    const patch = {};
+    if (req.body && Object.prototype.hasOwnProperty.call(req.body, "conversations")) {
+      patch.conversations = req.body.conversations;
+    }
+    if (req.body && Object.prototype.hasOwnProperty.call(req.body, "preferences")) {
+      patch.preferences = req.body.preferences;
+    }
+    const db = await updateUserDatabase(user, patch);
+    return res.json({
+      ok: true,
+      dbId: db.dbId,
+      storageMode: getStorageMode(),
+      updatedAt: db.updatedAt,
+    });
+  } catch (err) {
+    console.error("Save user DB error:", err);
+    return res.status(500).json({ error: "Failed to save user database." });
+  }
 });
 
 app.post("/api/auth/logout", (req, res) => {
@@ -509,13 +579,14 @@ app.get("/api/auth/google/callback", async (req, res) => {
       throw new Error("Could not load Google profile");
     }
 
-    setSignedSession(res, req, {
+    const user = setSignedSession(res, req, {
       id: `google:${profile.sub}`,
       fullName: profile.name || profile.email || "Google User",
       email: profile.email || "",
       provider: "google",
       imageUrl: profile.picture || "",
     });
+    await ensureUserDatabase(user);
     return res.redirect("/");
   } catch (err) {
     console.error("Google OAuth callback error:", err);
@@ -612,13 +683,14 @@ app.get("/api/auth/github/callback", async (req, res) => {
       }
     }
 
-    setSignedSession(res, req, {
+    const user = setSignedSession(res, req, {
       id: `github:${profile.id}`,
       fullName: profile.name || profile.login || "GitHub User",
       email,
       provider: "github",
       imageUrl: profile.avatar_url || "",
     });
+    await ensureUserDatabase(user);
     return res.redirect("/");
   } catch (err) {
     console.error("GitHub OAuth callback error:", err);

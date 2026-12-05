@@ -90,9 +90,21 @@
   let isRecordingVoice = false;
   let activeSpeakBtn = null;
   let currentUser = null;
+  let activeDbMeta = { dbId: "", storageMode: "local-browser" };
+  let dbSyncTimer = null;
+  let dbSyncInFlight = null;
   let authProviders = { google: false, github: false, email: true };
   let authCallbacks = { google: "", github: "" };
   let authFormMode = "login";
+
+  function getUserScope() {
+    if (!currentUser || !currentUser.id) return "guest";
+    return "u_" + String(currentUser.id).replace(/[^a-zA-Z0-9_-]/g, "_");
+  }
+
+  function scopedKey(baseKey) {
+    return `${baseKey}:${getUserScope()}`;
+  }
 
   // ========================================================================
   // Initialization
@@ -113,6 +125,12 @@
     checkBackendHealth();
     initAuth();
 
+    window.addEventListener("pagehide", () => {
+      if (dbSyncTimer) {
+        void flushUserDbSync();
+      }
+    });
+
     if (!window.katex) {
       window.addEventListener(
         "load",
@@ -128,7 +146,13 @@
 
   function loadPreference(key, fallback) {
     try {
-      return localStorage.getItem(key) || fallback;
+      const scoped = localStorage.getItem(scopedKey(key));
+      if (scoped !== null) return scoped;
+      // Only guest scope inherits legacy pre-isolation preferences
+      if (getUserScope() === "guest") {
+        return localStorage.getItem(key) || fallback;
+      }
+      return fallback;
     } catch {
       return fallback;
     }
@@ -136,15 +160,68 @@
 
   function savePreference(key, value) {
     try {
-      localStorage.setItem(key, String(value));
+      localStorage.setItem(scopedKey(key), String(value));
     } catch {
       // Ignore storage errors
+    }
+  }
+
+  function getCurrentPreferencesPayload() {
+    return {
+      model: selectedModel,
+      persona: selectedPersona,
+      slideTheme: selectedSlideTheme,
+      webSearch: webSearchEnabled,
+    };
+  }
+
+  function applyPreferencesFromStorageOrDb(prefs = null) {
+    if (prefs && typeof prefs === "object") {
+      if (typeof prefs.model === "string" && prefs.model) {
+        selectedModel = prefs.model;
+        savePreference(MODEL_STORAGE_KEY, selectedModel);
+      }
+      if (typeof prefs.persona === "string" && prefs.persona) {
+        selectedPersona = prefs.persona;
+        savePreference(PERSONA_STORAGE_KEY, selectedPersona);
+      }
+      if (typeof prefs.slideTheme === "string" && prefs.slideTheme) {
+        selectedSlideTheme = prefs.slideTheme;
+        savePreference(THEME_STORAGE_KEY, selectedSlideTheme);
+      }
+      if (typeof prefs.webSearch === "boolean") {
+        webSearchEnabled = prefs.webSearch;
+        savePreference(WEB_SEARCH_KEY, webSearchEnabled);
+      }
+    } else {
+      selectedModel = loadPreference(MODEL_STORAGE_KEY, "gemini-flash-lite-latest");
+      selectedPersona = loadPreference(PERSONA_STORAGE_KEY, "general");
+      selectedSlideTheme = loadPreference(THEME_STORAGE_KEY, "dark");
+      webSearchEnabled = loadPreference(WEB_SEARCH_KEY, "false") === "true";
+    }
+
+    if (modelSelect) {
+      const hasOption = Array.from(modelSelect.options).some((o) => o.value === selectedModel);
+      if (hasOption) modelSelect.value = selectedModel;
+    }
+    if (personaSelect) {
+      const hasOption = Array.from(personaSelect.options).some((o) => o.value === selectedPersona);
+      if (hasOption) personaSelect.value = selectedPersona;
+    }
+    if (slideThemeSelect) {
+      const hasOption = Array.from(slideThemeSelect.options).some((o) => o.value === selectedSlideTheme);
+      if (hasOption) slideThemeSelect.value = selectedSlideTheme;
+    }
+    syncWebSearchButton();
+    if (statusTitle?.textContent === "Gemini Connected" && statusSubtitle) {
+      statusSubtitle.textContent = selectedModel;
     }
   }
 
   function saveSelectedModel(model) {
     selectedModel = model;
     savePreference(MODEL_STORAGE_KEY, model);
+    scheduleUserDbSync();
   }
 
   function syncWebSearchButton() {
@@ -203,17 +280,20 @@
     personaSelect?.addEventListener("change", () => {
       selectedPersona = personaSelect.value;
       savePreference(PERSONA_STORAGE_KEY, selectedPersona);
+      scheduleUserDbSync();
     });
 
     slideThemeSelect?.addEventListener("change", () => {
       selectedSlideTheme = slideThemeSelect.value;
       savePreference(THEME_STORAGE_KEY, selectedSlideTheme);
+      scheduleUserDbSync();
     });
 
     webSearchBtn?.addEventListener("click", () => {
       webSearchEnabled = !webSearchEnabled;
       savePreference(WEB_SEARCH_KEY, webSearchEnabled);
       syncWebSearchButton();
+      scheduleUserDbSync();
     });
 
     // Voice input button
@@ -483,6 +563,7 @@
       currentUser = data.user || null;
       if (authPasswordInput) authPasswordInput.value = "";
       updateAuthUi();
+      await activateUserWorkspace(data.db || null);
       closeAuthModal();
     } catch (err) {
       showAuthError(err?.message || "Could not sign in.");
@@ -496,28 +577,38 @@
   }
 
   async function signOutUser() {
+    if (isGenerating) {
+      stopGeneration();
+    }
+    await flushUserDbSync();
     try {
       await fetch("/api/auth/logout", { method: "POST" });
     } catch {
       // Ignore network error on logout
     }
     currentUser = null;
+    activeDbMeta = { dbId: "", storageMode: "local-browser" };
+    switchToLocalScopeWorkspace();
     updateAuthUi();
   }
 
   function updateAuthUi() {
     if (currentUser) {
       const displayName = currentUser.fullName || currentUser.email || "Signed-in User";
-      const subLabel =
+      const baseIdentity =
         currentUser.email ||
         (currentUser.provider === "google"
           ? "Signed in with Google"
           : currentUser.provider === "github"
             ? "Signed in with GitHub"
             : "Signed in");
+      const dbTag = activeDbMeta.dbId ? `Private DB (${activeDbMeta.dbId})` : "Private DB";
 
       if (authSidebarName) authSidebarName.textContent = displayName;
-      if (authSidebarSub) authSidebarSub.textContent = subLabel;
+      if (authSidebarSub) {
+        authSidebarSub.textContent = `${baseIdentity} · ${dbTag}`;
+        authSidebarSub.title = `${baseIdentity} — Isolated database (${activeDbMeta.storageMode || "active"})`;
+      }
       if (sidebarSignInBtn) sidebarSignInBtn.textContent = "Sign Out";
 
       openAuthModalBtn?.classList.add("hidden");
@@ -572,11 +663,21 @@
         authProviders = data.providers || authProviders;
         authCallbacks = data.callbacks || authCallbacks;
         currentUser = data.user || null;
+        if (currentUser) {
+          activeDbMeta = {
+            dbId: currentUser.dbId || "",
+            storageMode: data.storageMode || "cloud",
+          };
+        }
       }
     } catch (err) {
       console.warn("Auth config check skipped:", err?.message || err);
     } finally {
       updateAuthUi();
+      if (currentUser) {
+        await activateUserWorkspace(null);
+        updateAuthUi();
+      }
     }
   }
 
@@ -614,18 +715,28 @@
 
   function loadConversations() {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      const parsed = raw ? JSON.parse(raw) : [];
-      return Array.isArray(parsed) ? parsed : [];
+      const raw = localStorage.getItem(scopedKey(STORAGE_KEY));
+      if (raw !== null) {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : [];
+      }
+      // Legacy pre-isolation data belongs only to guest mode so new accounts start completely isolated
+      if (getUserScope() === "guest") {
+        const legacyRaw = localStorage.getItem(STORAGE_KEY);
+        const parsed = legacyRaw ? JSON.parse(legacyRaw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+      }
+      return [];
     } catch {
       return [];
     }
   }
 
-  function saveConversations() {
-    const nonEmpty = conversations.filter((c) => c.messages.length > 0);
+  function persistLocalConversations(list) {
+    const nonEmpty = list.filter((c) => c.messages.length > 0);
+    const key = scopedKey(STORAGE_KEY);
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(nonEmpty));
+      localStorage.setItem(key, JSON.stringify(nonEmpty));
     } catch {
       // If images exceed localStorage quota, save text + attachment metadata without raw base64
       try {
@@ -640,11 +751,128 @@
               : undefined,
           })),
         }));
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(compact));
+        localStorage.setItem(key, JSON.stringify(compact));
       } catch {
         // Ignore remaining storage quota errors
       }
     }
+  }
+
+  function scheduleUserDbSync(immediate = false) {
+    if (!currentUser || !currentUser.id) return;
+    if (dbSyncTimer) {
+      clearTimeout(dbSyncTimer);
+      dbSyncTimer = null;
+    }
+    if (immediate) {
+      void flushUserDbSync();
+      return;
+    }
+    dbSyncTimer = setTimeout(() => {
+      dbSyncTimer = null;
+      void flushUserDbSync();
+    }, 350);
+  }
+
+  async function flushUserDbSync() {
+    if (!currentUser || !currentUser.id) return;
+    if (dbSyncTimer) {
+      clearTimeout(dbSyncTimer);
+      dbSyncTimer = null;
+    }
+    const payload = {
+      conversations: conversations.filter((c) => c.messages.length > 0),
+      preferences: getCurrentPreferencesPayload(),
+    };
+    const reqPromise = fetch("/api/user-db", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      keepalive: true,
+    })
+      .then(async (res) => {
+        if (!res.ok) return;
+        const data = await res.json().catch(() => null);
+        if (data?.dbId) {
+          activeDbMeta = {
+            dbId: data.dbId,
+            storageMode: data.storageMode || activeDbMeta.storageMode,
+          };
+        }
+      })
+      .catch((err) => {
+        console.warn("User DB sync deferred:", err?.message || err);
+      });
+
+    dbSyncInFlight = reqPromise;
+    await reqPromise;
+    if (dbSyncInFlight === reqPromise) {
+      dbSyncInFlight = null;
+    }
+  }
+
+  function switchToLocalScopeWorkspace() {
+    conversations = loadConversations();
+    activeChatId = conversations.length > 0 ? conversations[0].id : null;
+    if (!activeChatId) {
+      createNewChat({ switchImmediately: true, persistEmpty: false });
+    }
+    applyPreferencesFromStorageOrDb(null);
+    renderHistorySidebar();
+    renderActiveChat();
+  }
+
+  async function activateUserWorkspace(preloadedDb = null) {
+    if (!currentUser || !currentUser.id) {
+      switchToLocalScopeWorkspace();
+      return;
+    }
+
+    // Switch immediately to this user's isolated local cache while syncing server DB
+    switchToLocalScopeWorkspace();
+
+    let db = preloadedDb;
+    if (!db) {
+      try {
+        const res = await fetch("/api/user-db");
+        if (res.ok) {
+          db = await res.json();
+        }
+      } catch (err) {
+        console.warn("Could not fetch user database:", err?.message || err);
+      }
+    }
+
+    if (!db || typeof db !== "object") return;
+    activeDbMeta = {
+      dbId: db.dbId || currentUser.dbId || "",
+      storageMode: db.storageMode || activeDbMeta.storageMode,
+    };
+
+    const serverChats = Array.isArray(db.conversations) ? db.conversations : [];
+    const localChats = loadConversations().filter((c) => c.messages.length > 0);
+    if (serverChats.length > 0 || localChats.length === 0) {
+      conversations = [...serverChats];
+      persistLocalConversations(conversations);
+    } else {
+      // Push local cached chats for this same user if server DB is empty
+      conversations = [...localChats];
+      scheduleUserDbSync(true);
+    }
+
+    activeChatId = conversations.length > 0 ? conversations[0].id : null;
+    if (!activeChatId) {
+      createNewChat({ switchImmediately: true, persistEmpty: false });
+    }
+    applyPreferencesFromStorageOrDb(db.preferences || null);
+    renderHistorySidebar();
+    renderActiveChat();
+    updateAuthUi();
+  }
+
+  function saveConversations() {
+    persistLocalConversations(conversations);
+    scheduleUserDbSync();
   }
 
   function getActiveChat() {
